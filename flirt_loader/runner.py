@@ -1,0 +1,447 @@
+"""One signature run, start to finish, without any user interface.
+
+:func:`run` loads one or more signature files, checks them against the view,
+matches the functions, plans the names (resolving references to functions
+the same run names, see below), and applies the plan unless it is a preview.
+The commands in :mod:`plugin` and the scripting entry point
+:func:`plugin.apply_signatures` both go through it.
+
+References to functions that this run names itself cannot be checked in a
+first pass (the callee is still ``sub_XXXX``).  After planning, the planned
+names are offered to the reference resolver and every function whose result
+depended on references is matched again; this repeats until the plan stops
+changing (at most :data:`MAX_REFERENCE_PASSES` passes).
+"""
+
+from __future__ import annotations
+
+import dataclasses
+import os
+from dataclasses import dataclass, field
+from types import MappingProxyType
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Set, Tuple
+
+from . import bn_adapter as adapter
+from .core.arch import ida_arch_for
+from .core.compat import check_compatibility
+from .core.errors import ParseError
+from .core.fileio import read_file_capped
+from .core.loader import SignatureSet, load_signatures
+from .core.matcher import MatchResult
+from .core.planner import Plan, PlannedRename, merge_file_matches, plan_renames
+from .core.report import FileRow
+
+__all__ = [
+    "Options",
+    "FileResult",
+    "RunResult",
+    "MAX_REFERENCE_PASSES",
+    "SIGNATURE_EXTENSIONS",
+    "load_signature_file",
+    "signature_files_in",
+    "signature_subfolders",
+    "empty_folder_message",
+    "run",
+]
+
+#: Matching passes that use the names planned by earlier passes to verify references.
+MAX_REFERENCE_PASSES = 4
+#: File name extensions picked up from a folder.
+SIGNATURE_EXTENSIONS = (".sig", ".pat")
+#: Subfolders named in the message for a folder without signature files.
+MAX_LISTED_SUBFOLDERS = 8
+# IDA keeps its signatures in one subfolder of ``sig`` per processor module: PLFM id -> folder name.
+_IDA_SIG_FOLDERS: Mapping[int, str] = MappingProxyType({0: "pc", 12: "mips", 13: "arm", 15: "ppc"})
+
+
+@dataclass(frozen=True)
+class Options:
+    min_confidence: float = 0.5
+    rename_named: bool = False
+    verify_references: bool = True
+    apply_module_names: bool = True
+    add_comments: bool = True
+    create_functions: bool = True
+    add_tags: bool = True
+    demangle_names: bool = True
+    apply_prototypes: bool = False
+
+
+@dataclass
+class FileResult:
+    path: str
+    source: str
+    signatures: Optional[SignatureSet] = None
+    error: Optional[str] = None
+    skipped: Optional[str] = None  # why the file was not used
+    mismatches: Tuple[str, ...] = ()
+    warnings: List[str] = field(default_factory=list)
+    scanned: int = 0
+    matched: int = 0
+
+    @property
+    def used(self) -> bool:
+        return self.signatures is not None and self.error is None and self.skipped is None
+
+
+@dataclass
+class RunResult:
+    plan: Plan = field(default_factory=Plan)
+    applied: List[PlannedRename] = field(default_factory=list)
+    scanned: int = 0
+    cancelled: bool = False
+    declined: bool = False  # the user chose not to apply mismatching signatures
+    preview: bool = False
+    single_function: bool = False  # only the one selected function was matched and could be changed
+    failures: List[str] = field(default_factory=list)
+    warnings: List[str] = field(default_factory=list)
+    problems: List[str] = field(default_factory=list)
+    notes: List[str] = field(default_factory=list)
+    files: List[FileResult] = field(default_factory=list)
+    passes: int = 0
+    unscanned_reason: Optional[str] = None
+
+    @property
+    def title(self) -> str:
+        used = [item.source for item in self.files]
+        if len(used) == 1:
+            return used[0]
+        return f"{len(used)} signature files"
+
+    def file_rows(self) -> List[FileRow]:
+        rows: List[FileRow] = []
+        for item in self.files:
+            applied = sum(1 for rename in self.applied if (rename.source or item.source) == item.source)
+            if item.error:
+                status = f"error: {item.error}"
+            elif item.skipped:
+                status = f"skipped: {item.skipped}"
+            else:
+                status = "used"
+            signatures = item.signatures
+            rows.append(FileRow(
+                item.source,
+                signatures.arch if signatures is not None else "",
+                signatures.module_count if signatures is not None else 0,
+                item.matched,
+                applied if item.used else 0,
+                status,
+            ))
+        return rows
+
+
+def load_signature_file(path: str) -> SignatureSet:
+    """Read (size-capped) and parse a ``.sig`` or ``.pat`` file."""
+    return load_signatures(read_file_capped(path), source=os.path.basename(path))
+
+
+def signature_files_in(directory: str) -> List[str]:
+    """``.sig`` and ``.pat`` files directly inside ``directory``, sorted by name."""
+    found = []
+    for name in sorted(os.listdir(directory), key=str.lower):
+        path = os.path.join(directory, name)
+        if name.lower().endswith(SIGNATURE_EXTENSIONS) and os.path.isfile(path):
+            found.append(path)
+    return found
+
+
+def signature_subfolders(directory: str) -> List[Tuple[str, int]]:
+    """Folders directly inside ``directory`` that directly contain signature files, with their file counts.
+
+    Sorted by name; subfolders that cannot be read are left out.  Raises
+    ``OSError`` only when ``directory`` itself cannot be read.
+    """
+    found: List[Tuple[str, int]] = []
+    for name in sorted(os.listdir(directory), key=str.lower):
+        path = os.path.join(directory, name)
+        if not os.path.isdir(path):
+            continue
+        try:
+            count = len(signature_files_in(path))
+        except OSError:
+            continue
+        if count:
+            found.append((path, count))
+    return found
+
+
+def empty_folder_message(directory: str, arch: Optional[str] = None) -> str:
+    """What to tell a user whose folder has no signature files directly inside it.
+
+    The folder command does not search subfolders.  When subfolders hold
+    signature files (as IDA's ``sig`` folder, with one subfolder per
+    processor such as ``pc`` or ``arm``), they are named, and the one for the
+    view's Binary Ninja architecture ``arch`` is suggested when it is known.
+    """
+    text = f"{directory} contains no .sig or .pat files. Subfolders are not searched"
+    try:
+        subfolders = signature_subfolders(directory)
+    except OSError:
+        subfolders = []
+    if not subfolders:
+        return text + "."
+    listed = ", ".join(f"{os.path.basename(path)} ({count} file{'' if count == 1 else 's'})"
+                       for path, count in subfolders[:MAX_LISTED_SUBFOLDERS])
+    if len(subfolders) > MAX_LISTED_SUBFOLDERS:
+        listed += f" and {len(subfolders) - MAX_LISTED_SUBFOLDERS} more"
+    plfm = ida_arch_for(arch)
+    wanted = _IDA_SIG_FOLDERS.get(plfm) if plfm is not None else None
+    preferred = next((path for path, _ in subfolders if os.path.basename(path).lower() == wanted), None)
+    if preferred is not None:
+        advice = f"choose the folder for this binary's processor: {preferred}"
+    else:
+        advice = f"choose one of them, for example {subfolders[0][0]}"
+    return f"{text}, but these subfolders contain signature files: {listed}. To use them, {advice}."
+
+
+Progress = Callable[[str], None]
+
+
+def run(
+    bv: Any,
+    paths: Sequence[str],
+    options: Options,
+    *,
+    functions: Optional[Sequence[Any]] = None,
+    single_function: bool = False,
+    preview: bool = False,
+    progress: Optional[Progress] = None,
+    scan_progress: Optional[Callable[[str, int, int], None]] = None,
+    should_cancel: Optional[Callable[[], bool]] = None,
+    confirm_mismatch: Optional[Callable[[str, Sequence[str]], bool]] = None,
+    skip_mismatched: bool = False,
+    wait_for_analysis: bool = True,
+) -> RunResult:
+    """Match ``functions`` (default: every function of ``bv``) against the files in ``paths``.
+
+    With one file, a file that cannot be read raises ``OSError`` or
+    :class:`ParseError`; with several, the error is recorded and the other
+    files are used.  A file whose processor or bitness clearly differs from
+    the view is skipped when ``skip_mismatched`` is set; otherwise
+    ``confirm_mismatch(source, mismatches)`` decides (no callback: it is used,
+    with a warning).  ``single_function`` limits all changes to the one
+    function in ``functions``.  Nothing is changed when ``preview`` is set or
+    the run is cancelled.
+
+    ``progress(message)`` is called at every step (it may raise to abort the
+    run before anything is applied); ``scan_progress(file, done, total)``
+    while functions are matched, and ``should_cancel()`` is polled.
+    """
+    report = progress or (lambda message: None)
+    cancelled = should_cancel or (lambda: False)
+    result = RunResult(preview=preview, single_function=single_function)
+    facts = adapter.view_facts(bv)
+    loaded: List[FileResult] = []
+    for path in paths:
+        if cancelled():
+            result.cancelled = True
+            return result
+        source = os.path.basename(path)
+        if any(other.source == source for other in result.files):
+            source = path  # two files of the same name (from different folders): tell them apart
+        item = FileResult(path, source)
+        result.files.append(item)
+        report(f"reading {item.source}")
+        try:
+            item.signatures = load_signature_file(path)
+        except (OSError, ParseError) as exc:
+            if len(paths) == 1:
+                raise
+            item.error = str(exc)
+            result.warnings.append(f"{item.source}: {exc}")
+            continue
+        signatures = item.signatures
+        compatibility = check_compatibility(signatures, facts)
+        item.mismatches = compatibility.mismatches
+        item.warnings = list(signatures.warnings) + list(compatibility.warnings)
+        for warning in item.warnings:
+            adapter.log("warn", f"{item.source}: {warning}")
+        if compatibility.mismatch:
+            for mismatch in compatibility.mismatches:
+                adapter.log("warn", f"{item.source}: {mismatch}")
+            if skip_mismatched:
+                item.skipped = "; ".join(compatibility.mismatches)
+                continue
+            if confirm_mismatch is not None and not confirm_mismatch(item.source, compatibility.mismatches):
+                item.skipped = "not applied: " + "; ".join(compatibility.mismatches)
+                result.declined = True
+                continue
+            result.problems += [f"{item.source}: {text}" if len(paths) > 1 else text
+                                for text in compatibility.mismatches]
+        result.warnings += [f"{item.source}: {text}" if len(paths) > 1 else text for text in item.warnings]
+        loaded.append(item)
+    if not loaded:
+        if not result.declined and len(paths) != 1:
+            result.unscanned_reason = "No usable signature file was found in the folder."
+        elif result.declined:
+            result.unscanned_reason = "The signatures were not applied because they do not fit this binary."
+        return result
+
+    if wait_for_analysis and not single_function:
+        note = adapter.wait_for_analysis(bv, lambda: report("waiting for the analysis to finish"))
+        if note:
+            result.notes.append(note)
+    requested = list(bv.functions if functions is None else functions)
+    if single_function:
+        states = adapter.collect_states(bv, requested)
+    else:
+        states = adapter.collect_states(bv)
+    starts = sorted(_starts_of(bv) | set(states))
+    targets_for: Dict[str, List[Any]] = {}
+    entries: Optional[List[Any]] = None
+    for item in loaded:
+        signatures = item.signatures
+        assert signatures is not None
+        if signatures.startup:
+            if entries is None:
+                entries = adapter.entry_functions(bv)
+            entry_starts = {_start_of(func) for func in entries}
+            chosen = [func for func in requested if _start_of(func) in entry_starts]
+            targets_for[item.source] = chosen
+            result.notes.append(
+                f"{item.source} is a startup signature file: only the program's entry functions were matched "
+                f"({len(chosen)} function(s))."
+            )
+        else:
+            targets_for[item.source] = requested
+
+    scans: Dict[str, adapter.ScanResult] = {}
+    for item in loaded:
+        signatures = item.signatures
+        assert signatures is not None
+        scan = adapter.scan_functions(
+            bv,
+            signatures,
+            targets_for[item.source],
+            verify_references=options.verify_references,
+            progress=(None if scan_progress is None
+                      else lambda done, total, name=item.source: scan_progress(name, done, total)),
+            should_cancel=cancelled,
+            starts=starts,
+        )
+        if scan.cancelled:
+            adapter.log("info", f"cancelled after {scan.scanned} function(s); no names applied")
+            result.cancelled = True
+            result.scanned = scan.scanned
+            return result
+        scans[item.source] = scan
+        item.scanned = scan.scanned
+    result.scanned = max(scan.scanned for scan in scans.values())
+    if result.scanned == 0:
+        result.unscanned_reason = _unscanned_reason(requested, single_function, loaded)
+
+    def make_plan() -> Plan:
+        merged = merge_file_matches([(item.source, scans[item.source].matches) for item in loaded])
+        if len(loaded) == 1:  # one file: keep the results untagged so names carry the run's source
+            merged = {address: [_untag(found) for found in results] for address, results in merged.items()}
+        allow_module_names = options.apply_module_names and not single_function
+        return plan_renames(
+            states,
+            merged,
+            min_confidence=options.min_confidence,
+            rename_named=options.rename_named,
+            apply_module_names=allow_module_names,
+            create_functions=options.create_functions and allow_module_names,
+            state_at=lambda address: adapter.state_at(bv, address),
+        )
+
+    plan = make_plan()
+    result.passes = 1
+    if options.verify_references:
+        overlay: Dict[int, str] = {}
+        while result.passes < MAX_REFERENCE_PASSES:
+            planned = {rename.address: rename.new_name for rename in plan.renames}
+            changed = {address for address in set(planned) | set(overlay)
+                       if planned.get(address) != overlay.get(address)}
+            consulted: Set[int] = set().union(*(scan.ref_targets for scan in scans.values()))
+            if not changed & consulted:
+                break  # no reference check looked at a name that changed: matching again changes nothing
+            overlay = planned
+            report(f"checking references against the planned names (pass {result.passes + 1})")
+            for item in loaded:
+                signatures = item.signatures
+                assert signatures is not None
+                scan = scans[item.source]
+                again = [func for func in targets_for[item.source] if _start_of(func) in scan.ref_sensitive]
+                if not again:
+                    continue
+                rescan = adapter.scan_functions(
+                    bv, signatures, again, verify_references=True, should_cancel=cancelled, overlay=overlay,
+                    starts=starts,
+                )
+                if rescan.cancelled:
+                    result.cancelled = True
+                    return result
+                scan.ref_targets |= rescan.ref_targets
+                for func in again:
+                    address = _start_of(func)
+                    if address in rescan.matches:
+                        scan.matches[address] = rescan.matches[address]
+                    else:
+                        scan.matches.pop(address, None)
+            plan = make_plan()
+            result.passes += 1
+        if result.passes > 1:
+            result.notes.append(
+                f"References to functions named by this run were checked in {result.passes} matching passes."
+            )
+    for item in loaded:
+        item.matched = len(scans[item.source].matches)
+    result.plan = plan
+    if preview:
+        result.applied = list(plan.renames)
+        return result
+    if cancelled():
+        result.cancelled = True
+        return result
+    report("applying names")
+    source = loaded[0].source if len(loaded) == 1 else ", ".join(item.source for item in loaded)
+    outcome = adapter.apply_plan(
+        bv,
+        plan,
+        source=source,
+        add_comments=options.add_comments,
+        add_tags=options.add_tags,
+        demangle=options.demangle_names,
+        apply_types=options.apply_prototypes,
+    )
+    result.applied = outcome.applied
+    result.failures = outcome.failures
+    result.warnings += outcome.warnings + [f"could not apply {failure}" for failure in outcome.failures[:20]]
+    if len(outcome.failures) > 20:
+        result.warnings.append(f"... and {len(outcome.failures) - 20} more failure(s); see the log")
+    for failure in outcome.failures[:20]:
+        adapter.log("warn", f"could not apply {failure}")
+    if outcome.typed:
+        result.notes.append(f"Applied {outcome.typed} prototype(s) from demangled names.")
+    return result
+
+
+def _untag(found: MatchResult) -> MatchResult:
+    return dataclasses.replace(found, source="") if found.source else found
+
+
+def _start_of(func: Any) -> Optional[int]:
+    try:
+        return int(func.start)
+    except Exception:
+        return None
+
+
+def _starts_of(bv: Any) -> Set[int]:
+    starts: Set[int] = set()
+    for func in list(bv.functions):
+        start = _start_of(func)
+        if start is not None:
+            starts.add(start)
+    return starts
+
+
+def _unscanned_reason(requested: Sequence[Any], single_function: bool, loaded: Sequence[FileResult]) -> str:
+    if single_function and requested:
+        return ("No function was scanned: the selected function is an import or external stub, which has no code "
+                "in this binary.")
+    if any(item.signatures is not None and item.signatures.startup for item in loaded):
+        return ("No function was scanned: the signatures are startup signatures, which are matched only against the "
+                "program's entry functions, and none was found.")
+    return "No function was scanned: the view has no functions with code yet. Wait for the analysis to finish."

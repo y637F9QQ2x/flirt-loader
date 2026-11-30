@@ -1,0 +1,490 @@
+"""Markdown reports, comment texts and tag texts (pure string building)."""
+
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass
+from typing import Iterable, List, Optional, Sequence, Tuple
+
+from .arch import arch_name
+from .constants import APP_TYPES, FEATURES, FILE_TYPES, OS_TYPES, describe_flags
+from .loader import SignatureSet
+from .planner import CollisionNote, Plan, PlannedRename
+from .sig_model import iter_modules
+
+__all__ = [
+    "COMMENT_PREFIX",
+    "FileRow",
+    "escape_markdown",
+    "address_cell",
+    "rename_comment",
+    "rename_tag",
+    "collision_comment",
+    "collision_tag",
+    "merge_comment",
+    "strip_comment",
+    "names_source",
+    "dropped_names_reason",
+    "nothing_applied_hints",
+    "apply_report",
+    "info_report",
+    "MAX_REPORT_ROWS",
+]
+
+#: Every comment line written by the plugin starts with this marker.
+COMMENT_PREFIX = "[FLIRT]"
+#: Longest table in a report.
+MAX_REPORT_ROWS = 2000
+
+_MARKDOWN_SPECIAL = re.compile(r"([\\`*_{}\[\]<>()#+\-.!|~])")
+_WHITESPACE = re.compile(r"\s+")
+#: The parenthesised part of a rename tag: ``how, confidence, file`` (see :func:`rename_tag`).
+_RENAME_DETAILS = re.compile(
+    r"(?:signature match|from module matched at 0x[0-9a-f]+), \d+%, (?P<source>.+)\Z", re.DOTALL
+)
+
+
+@dataclass(frozen=True)
+class FileRow:
+    """One signature file of a run, for the per-file table."""
+
+    file: str
+    processor: str = ""
+    modules: int = 0
+    matched: int = 0
+    applied: int = 0
+    status: str = "used"
+
+
+def escape_markdown(text: object) -> str:
+    """Escape Markdown syntax and collapse whitespace so ``text`` renders literally in one table cell."""
+    return _MARKDOWN_SPECIAL.sub(r"\\\1", _WHITESPACE.sub(" ", str(text)).strip())
+
+
+def address_cell(address: int, links: bool = True) -> str:
+    """``0x401000``, as a link Binary Ninja's report view navigates to when ``links`` is set."""
+    text = f"0x{address:x}"
+    return f"[{text}](binaryninja://?expr={text})" if links else text
+
+
+def _percent(confidence: float) -> str:
+    return f"{round(confidence * 100)}%"
+
+
+def _how(rename: PlannedRename) -> str:
+    if rename.via_module:
+        return f"from module matched at 0x{rename.source_address:x}"
+    return "signature match"
+
+
+def rename_tag(rename: PlannedRename, source: str) -> str:
+    """Tag text for an applied name: ``name (how, confidence, file)``."""
+    return f"{rename.new_name} ({_how(rename)}, {_percent(rename.confidence)}, {rename.source or source})"
+
+
+def rename_comment(rename: PlannedRename, source: str) -> str:
+    return f"{COMMENT_PREFIX} {rename_tag(rename, source)}"
+
+
+def _collision_names(note: CollisionNote, limit: int) -> str:
+    names = list(note.candidates[:limit])
+    if len(note.candidates) > limit:
+        names.append(f"... {len(note.candidates) - limit} more")
+    return ", ".join(names)
+
+
+def collision_tag(note: CollisionNote, source: str, limit: int = 12) -> str:
+    kind = "collision" if note.reason == "collision" else "conflicting module names"
+    return f"{kind}: {_collision_names(note, limit)} ({note.source or source})"
+
+
+def collision_comment(note: CollisionNote, source: str, limit: int = 12) -> str:
+    return f"{COMMENT_PREFIX} {collision_tag(note, source, limit)}"
+
+
+def _trailing_group(text: str) -> Optional[str]:
+    """Contents of the parenthesised group that ends ``text`` (``"a (b (c))"`` -> ``"b (c)"``), or ``None``.
+
+    The group is found by balancing parentheses from the end, so names with
+    parentheses before it, and file names with balanced parentheses inside
+    it, are handled.  The group must follow a space, as the tag texts write it.
+    """
+    if not text.endswith(")"):
+        return None
+    depth = 0
+    for index in range(len(text) - 1, -1, -1):
+        char = text[index]
+        if char == ")":
+            depth += 1
+        elif char == "(":
+            depth -= 1
+            if depth == 0:
+                return text[index + 1:-1] if index > 0 and text[index - 1] == " " else None
+    return None
+
+
+def names_source(text: str, source: str) -> bool:
+    """Whether a comment line or tag text written by this plugin names the signature file ``source``.
+
+    A rename names exactly one file (``_f (signature match, 100%, a.sig)``);
+    a collision names every file whose matches collided, joined by ``", "``
+    (``collision: _a, _b (a.sig, b.sig)``), so any one of them is a match.
+    Texts whose file part cannot be located fall back to comparing the end
+    of the text.
+    """
+    if not source:
+        return False
+    group = _trailing_group(text)
+    if group is None:
+        return text.endswith(f"({source})") or text.endswith(f", {source})")
+    rename = _RENAME_DETAILS.match(group)
+    if rename is not None:
+        return rename.group("source") == source
+    if group == source:
+        return True
+    # a ", "-joined list: compare whole items only (a file name may itself contain ", ")
+    return group.startswith(f"{source}, ") or group.endswith(f", {source}") or f", {source}, " in group
+
+
+def _ours(line: str, source: Optional[str]) -> bool:
+    if not line.startswith(COMMENT_PREFIX):
+        return False
+    return source is None or names_source(line, source)
+
+
+def strip_comment(comment: str, source: Optional[str] = None) -> str:
+    """``comment`` without the lines this plugin wrote (only those naming ``source`` when given)."""
+    lines = [line for line in (comment or "").splitlines() if not _ours(line, source)]
+    return "\n".join(lines).strip("\n")
+
+
+def merge_comment(existing: str, line: str) -> str:
+    """Replace earlier plugin lines of ``existing`` by ``line``, keeping the user's text."""
+    kept = strip_comment(existing)
+    return f"{kept}\n{line}" if kept else line
+
+
+def _table(header: Sequence[str], rows: Iterable[Sequence[str]], total: int) -> List[str]:
+    lines = ["| " + " | ".join(header) + " |", "|" + "|".join("---" for _ in header) + "|"]
+    for count, row in enumerate(rows):
+        if count >= MAX_REPORT_ROWS:
+            lines.append("")
+            lines.append(f"... {total - MAX_REPORT_ROWS} more row(s) not shown")
+            break
+        lines.append("| " + " | ".join(row) + " |")
+    return lines
+
+
+def _bullets(title: str, items: Sequence[str], escape: bool = True) -> List[str]:
+    if not items:
+        return []
+    return [f"## {title}", ""] + [f"- {escape_markdown(item) if escape else item}" for item in items] + [""]
+
+
+_CREATE_FUNCTIONS = "\"Create functions for module names\" (`flirtloader.createFunctions`)"
+_MODULE_NAMES = "\"Apply other names of a matched module\" (`flirtloader.applyModuleNames`)"
+
+
+def dropped_names_reason(plan: Plan, *, create_functions: Optional[bool] = None, single_function: bool = False) -> str:
+    """Why the names in :attr:`Plan.dropped` got no function, and what would change that (Markdown sentences).
+
+    ``create_functions`` is the user's ``flirtloader.createFunctions``
+    setting (``None``: unknown); the plan itself records whether functions
+    could be created in this run.
+    """
+    if plan.create_functions:
+        return ("No function could be created at their addresses: the address is not executable code of this "
+                "binary, or it holds an import or external symbol.")
+    if single_function:
+        return ("\"Apply signature file to current function\" changes only the selected function; use \"Apply "
+                "signature file...\" to name and create the functions at these addresses.")
+    needed: List[str] = []
+    if create_functions is not True:
+        needed.append(_CREATE_FUNCTIONS)
+    if not plan.apply_module_names:
+        needed.append(_MODULE_NAMES)
+    if not needed:
+        return "No function starts at their addresses, and this run did not create functions."
+    return f"No function starts at their addresses: enable {' and '.join(needed)} to create functions there."
+
+
+def nothing_applied_hints(
+    plan: Plan,
+    *,
+    scanned: int,
+    min_confidence: Optional[float] = None,
+    unscanned_reason: Optional[str] = None,
+    create_functions: Optional[bool] = None,
+    single_function: bool = False,
+) -> List[str]:
+    """Likely reasons why a run applied no name, most likely first (Markdown; ``unscanned_reason`` is escaped).
+
+    ``create_functions`` (the ``flirtloader.createFunctions`` setting) and
+    ``single_function`` (the run matched one selected function) explain the
+    module names that got no function, see :func:`dropped_names_reason`.
+    """
+    hints: List[str] = []
+    if scanned == 0:
+        hints.append(escape_markdown(unscanned_reason) if unscanned_reason else
+                     "No function was scanned: the view has no functions with code yet.")
+        return hints
+    if plan.matched == 0:
+        hints.append(
+            "No function matched the signatures. Check that the file is for this processor, compiler and library "
+            "version, and that the analysis has finished creating functions."
+        )
+    if plan.below_threshold:
+        threshold = f"the {_percent(min_confidence)} " if min_confidence is not None else "the "
+        hints.append(
+            f"{plan.below_threshold} match(es) scored below {threshold}minimum confidence: lower \"Minimum "
+            "confidence\" (`flirtloader.minimumConfidence`) to apply them (see \"Below the confidence threshold\")."
+        )
+    if plan.skipped_named:
+        hints.append(
+            f"{plan.skipped_named} function(s) already have a name: enable \"Rename named functions\" "
+            "(`flirtloader.renameNamedFunctions`) to replace them (see \"Kept existing names\")."
+        )
+    if plan.collisions:
+        hints.append(
+            f"{len(plan.collisions)} function(s) matched several names equally well and were not renamed; review "
+            "them under \"Collisions and conflicts\"."
+        )
+    if plan.unchanged:
+        hints.append(f"{plan.unchanged} function(s) already carry the name from the signatures.")
+    if plan.dropped:
+        reason = dropped_names_reason(plan, create_functions=create_functions, single_function=single_function)
+        hints.append(f"{len(plan.dropped)} module name(s) were not applied (see \"Module names without a "
+                     f"function\"). {reason}")
+    return hints
+
+
+def apply_report(
+    source: str,
+    plan: Plan,
+    applied: Sequence[PlannedRename],
+    *,
+    scanned: int,
+    cancelled: bool = False,
+    warnings: Sequence[str] = (),
+    problems: Sequence[str] = (),
+    notes: Sequence[str] = (),
+    preview: bool = False,
+    files: Sequence[FileRow] = (),
+    links: bool = True,
+    min_confidence: Optional[float] = None,
+    unscanned_reason: Optional[str] = None,
+    create_functions: Optional[bool] = None,
+    single_function: bool = False,
+) -> str:
+    """Summary of one "apply signatures" run (or of a preview, which applies nothing).
+
+    ``problems`` (clear mismatches) are shown in bold at the top; with
+    ``links`` addresses are links Binary Ninja's report view navigates to.
+    ``create_functions`` (the ``flirtloader.createFunctions`` setting) and
+    ``single_function`` explain the module names that got no function.
+    """
+    heading = "FLIRT Loader preview" if preview else "FLIRT Loader"
+    lines = [f"# {heading}: {escape_markdown(source)}", ""]
+    for problem in problems:
+        lines += [f"**Warning: {escape_markdown(problem)}**", ""]
+    if cancelled:
+        lines += ["**Cancelled** - nothing was applied.", ""]
+    elif preview:
+        lines += ["**Preview** - nothing was changed. These are the names \"Apply\" would set with the current "
+                  "settings.", ""]
+    applied_label = "names that would be applied" if preview else "names applied"
+    lines += [
+        f"- functions scanned: {scanned}",
+        f"- functions with a match: {plan.matched}",
+        f"- {applied_label}: {len(applied)}",
+    ]
+    created = sum(1 for item in applied if item.create_function)
+    if created:
+        lines.append(f"- functions {'to be ' if preview else ''}created for module names: {created}")
+    lines += [
+        f"- collisions / conflicts (not renamed): {len(plan.collisions)}",
+        f"- already named this way: {plan.unchanged}",
+        f"- kept existing names: {plan.skipped_named}",
+        f"- matches below the confidence threshold: {plan.below_threshold}",
+    ]
+    if plan.dropped:
+        lines.append(f"- module names without a function (not applied): {len(plan.dropped)}")
+    lines.append("")
+    lines += _bullets("Notes", notes)
+    lines += _bullets("Warnings", warnings)
+    if not applied and not cancelled:
+        hints = nothing_applied_hints(
+            plan, scanned=scanned, min_confidence=min_confidence, unscanned_reason=unscanned_reason,
+            create_functions=create_functions, single_function=single_function,
+        )
+        lines += _bullets("Why nothing would be applied" if preview else "Why nothing was applied", hints, escape=False)
+    if files:
+        lines += ["## Signature files", ""]
+        lines += _table(
+            ("File", "Processor", "Modules", "Functions matched", "Names applied" if not preview else "Names",
+             "Status"),
+            (
+                (escape_markdown(row.file), escape_markdown(row.processor) or "-", str(row.modules), str(row.matched),
+                 str(row.applied), escape_markdown(row.status))
+                for row in files
+            ),
+            len(files),
+        )
+        lines.append("")
+    several = len(files) > 1
+
+    def file_of(item_source: str) -> Tuple[str, ...]:
+        return (escape_markdown(item_source or source),) if several else ()
+
+    if applied:
+        lines += ["## Names that would be applied" if preview else "## Applied names", ""]
+        lines += _table(
+            ("Address", "Previous name", "New name", "Confidence", "Kind", "Matched at") + (("File",) if several else ()),
+            (
+                (
+                    address_cell(item.address, links),
+                    escape_markdown(item.old_name),
+                    escape_markdown(item.new_name),
+                    _percent(item.confidence),
+                    ("module name" if item.via_module else "signature match")
+                    + (" (new function)" if item.create_function else ""),
+                    address_cell(item.source_address, links),
+                ) + file_of(item.source)
+                for item in applied
+            ),
+            len(applied),
+        )
+        lines.append("")
+    if plan.collisions:
+        lines += ["## Collisions and conflicts", "",
+                  "These functions were not renamed: several names fit equally well. The confidence is the best "
+                  "candidate's before the collision penalty.", ""]
+        lines += _table(
+            ("Address", "Current name", "Candidates", "Best confidence", "Reason") + (("File",) if several else ()),
+            (
+                (
+                    address_cell(note.address, links),
+                    escape_markdown(note.current_name),
+                    escape_markdown(", ".join(note.candidates)),
+                    _percent(note.confidence),
+                    note.reason,
+                ) + file_of(note.source)
+                for note in plan.collisions
+            ),
+            len(plan.collisions),
+        )
+        lines.append("")
+    if plan.near_misses:
+        lines += ["## Below the confidence threshold", ""]
+        lines += _table(
+            ("Address", "Current name", "Signature name(s)", "Confidence") + (("File",) if several else ()),
+            (
+                (
+                    address_cell(item.address, links),
+                    escape_markdown(item.current_name),
+                    escape_markdown(", ".join(item.candidates)),
+                    _percent(item.confidence),
+                ) + file_of(item.source)
+                for item in plan.near_misses
+            ),
+            len(plan.near_misses),
+        )
+        lines.append("")
+    if plan.kept:
+        lines += ["## Kept existing names", ""]
+        lines += _table(
+            ("Address", "Current name", "Signature name", "Confidence") + (("File",) if several else ()),
+            (
+                (
+                    address_cell(item.address, links),
+                    escape_markdown(item.current_name),
+                    escape_markdown(item.proposed_name),
+                    _percent(item.confidence),
+                ) + file_of(item.source)
+                for item in plan.kept
+            ),
+            len(plan.kept),
+        )
+        lines.append("")
+    if plan.dropped:
+        reason = dropped_names_reason(plan, create_functions=create_functions, single_function=single_function)
+        lines += ["## Module names without a function", "",
+                  reason, ""]
+        lines += _table(
+            ("Address", "Name", "From module matched at") + (("File",) if several else ()),
+            (
+                (
+                    address_cell(item.address, links),
+                    escape_markdown(item.name),
+                    address_cell(item.source_address, links),
+                ) + file_of(item.source)
+                for item in plan.dropped
+            ),
+            len(plan.dropped),
+        )
+        lines.append("")
+    return "\n".join(lines)
+
+
+def _name_rows(signatures: SignatureSet) -> Tuple[List[Tuple[str, str, str, str, str]], int]:
+    """Table rows of the names a file defines (at most MAX_REPORT_ROWS + 1) and the total number of names."""
+    rows: List[Tuple[str, str, str, str, str]] = []
+    total = 0
+
+    def add(name: str, offset: int, length: int, crc_len: int, notes: str) -> None:
+        nonlocal total
+        total += 1
+        if len(rows) <= MAX_REPORT_ROWS:
+            rows.append((name, f"0x{offset:x}", f"0x{length:x}", str(crc_len), notes))
+
+    if signatures.sig is not None:
+        for module, _ in iter_modules(signatures.sig.tree):
+            for public in module.publics:
+                if public.name:
+                    notes = ", ".join(text for flag, text in ((public.local, "local"),
+                                                              (public.collision, "unresolved collision")) if flag)
+                    add(public.name, public.offset, module.length, module.crc_len, notes)
+    else:
+        for entry in signatures.patterns or ():
+            for item in entry.publics:
+                add(item.name, item.offset, entry.total_len, entry.crc_len, "local" if item.local else "")
+    return rows, total
+
+
+def info_report(signatures: SignatureSet) -> str:
+    """Description of a signature file: header fields, counts and the names it defines."""
+    lines = [f"# FLIRT signature file: {escape_markdown(signatures.source or 'unnamed')}", ""]
+    rows = [("Format", ".sig" if signatures.kind == "sig" else ".pat")]
+    sig = signatures.sig
+    if sig is not None and sig.header is not None:
+        header = sig.header
+        rows += [
+            ("Version", str(sig.version)),
+            ("Library", escape_markdown(sig.library_name) or "-"),
+            ("Processor", f"{escape_markdown(arch_name(header.arch_id))} ({header.arch_id})"),
+            ("File types", escape_markdown(", ".join(describe_flags(header.file_types, FILE_TYPES))) or "-"),
+            ("OS types", escape_markdown(", ".join(describe_flags(header.os_types, OS_TYPES))) or "-"),
+            ("Application types", escape_markdown(", ".join(describe_flags(header.app_types, APP_TYPES))) or "-"),
+            ("Features", escape_markdown(", ".join(describe_flags(header.features, FEATURES))) or "-"),
+        ]
+    else:
+        rows.append(("Processor", "any (.pat files do not name one)"))
+    rows.append(("Modules", str(signatures.module_count)))
+    announced = signatures.header_module_count
+    if announced is not None and announced != signatures.module_count:
+        rows.append(("Modules announced by the header", f"{announced} (the file contains {signatures.module_count})"))
+    rows.append(("Longest signature (bytes)", str(signatures.needed_length)))
+    lines += _table(("Field", "Value"), rows, len(rows))
+    lines.append("")
+    if signatures.startup:
+        lines += ["This is a startup signature file: it is matched only against the program's entry functions.", ""]
+    lines += _bullets("Warnings", signatures.warnings)
+    names, total = _name_rows(signatures)
+    lines += [f"## Names ({total})", ""]
+    lines += _table(
+        ("Name", "Offset", "Module length", "CRC bytes", "Notes"),
+        ((escape_markdown(name), offset, length, crc, notes) for name, offset, length, crc, notes in names),
+        total,
+    )
+    lines.append("")
+    return "\n".join(lines)
