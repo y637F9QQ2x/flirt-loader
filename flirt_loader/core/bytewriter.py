@@ -4,22 +4,22 @@ from __future__ import annotations
 
 from .errors import EncodeError
 
-__all__ = ["ByteWriter", "encode_max_2_bytes", "encode_multiple_bytes"]
+__all__ = ["ByteWriter", "encode_packed15", "encode_packed32"]
 
 
-def encode_max_2_bytes(value: int) -> bytes:
-    """Shortest ``max_2_bytes`` encoding of ``value`` (0..0x7FFF)."""
+def encode_packed15(value: int) -> bytes:
+    """Shortest ``packed15`` encoding of ``value`` (0..0x7FFF)."""
     if not isinstance(value, int) or isinstance(value, bool) or not 0 <= value <= 0x7FFF:
-        raise EncodeError(f"value {value!r} does not fit a FLIRT max_2_bytes field (0..0x7FFF)")
+        raise EncodeError(f"value {value!r} does not fit a FLIRT packed15 field (0..0x7FFF)")
     if value < 0x80:
         return bytes((value,))
     return bytes((0x80 | (value >> 8), value & 0xFF))
 
 
-def encode_multiple_bytes(value: int) -> bytes:
-    """Shortest ``multiple_bytes`` encoding of ``value`` (0..0xFFFFFFFF)."""
+def encode_packed32(value: int) -> bytes:
+    """Shortest ``packed32`` encoding of ``value`` (0..0xFFFFFFFF)."""
     if not isinstance(value, int) or isinstance(value, bool) or not 0 <= value <= 0xFFFFFFFF:
-        raise EncodeError(f"value {value!r} does not fit a FLIRT multiple_bytes field (0..0xFFFFFFFF)")
+        raise EncodeError(f"value {value!r} does not fit a FLIRT packed32 field (0..0xFFFFFFFF)")
     if value < 0x80:
         return bytes((value,))
     if value < 0x4000:
@@ -63,8 +63,8 @@ class ByteWriter:
     def u32le(self, value: int, what: str = "32-bit field") -> None:
         self._uint(value, 4, "little", what)
 
-    def max_2_bytes(self, value: int) -> None:
-        self._out += encode_max_2_bytes(value)
+    def packed15(self, value: int) -> None:
+        self._out += encode_packed15(value)
 
-    def multiple_bytes(self, value: int) -> None:
-        self._out += encode_multiple_bytes(value)
+    def packed32(self, value: int) -> None:
+        self._out += encode_packed32(value)

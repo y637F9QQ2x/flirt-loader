@@ -7,7 +7,33 @@ from typing import Mapping, Optional
 
 __all__ = ["IDA_ARCHITECTURES", "arch_name", "ida_arch_for", "arch_compatible"]
 
-#: ``PLFM_*`` processor ids from the IDA SDK (``idp.hpp``), as stored in the ``arch`` byte.
+# The processor ids and names below are the values and names of the PLFM_* constants in
+# src/include/idp.hpp of the public IDA SDK (https://github.com/HexRaysSA/ida-sdk), used under its
+# license, which is reproduced here:
+#
+#   MIT License
+#
+#   Copyright (c) 2025  Hex-Rays SA
+#
+#   Permission is hereby granted, free of charge, to any person obtaining a copy
+#   of this software and associated documentation files (the "Software"), to deal
+#   in the Software without restriction, including without limitation the rights
+#   to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+#   copies of the Software, and to permit persons to whom the Software is
+#   furnished to do so, subject to the following conditions:
+#
+#   The above copyright notice and this permission notice shall be included in all
+#   copies or substantial portions of the Software.
+#
+#   THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+#   IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+#   FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+#   AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+#   LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+#   OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+#   SOFTWARE.
+
+#: ``PLFM_*`` processor ids as stored in the ``arch`` byte of a ``.sig`` header, with their short names.
 IDA_ARCHITECTURES: Mapping[int, str] = MappingProxyType({
     0: "386",
     1: "Z80",

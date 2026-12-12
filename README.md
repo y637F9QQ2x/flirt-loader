@@ -19,10 +19,10 @@ All commands are under **Plugins > FLIRT Loader**.
 | Apply signature file to current function... | Matches only the selected function and names only that function. Other functions are never changed, also not through the other names of the matched module. |
 | Preview signature file matches... | Does everything "Apply" does except changing the view: the report shows the names that would be applied with the current settings. |
 | Show signature file information... | Shows the header fields (version, library name, processor, file/OS/application types, features), the module count and the names the file defines (name, offset, module length, CRC length, local/collision flags), without applying anything. |
-| Remove applied names and comments | Reverts the names, comments and tags FLIRT Loader applied to this view and deletes the functions it created (see "Undo" below). Asks for confirmation first. Only available when FLIRT Loader has applied something to the view. |
+| Remove applied names and comments | Reverts the names, comments and tags FLIRT Loader applied to this view and deletes the functions it created (see "Undo" below). Asks for confirmation first, then runs as a cancellable background task; cancelling changes nothing. Only available when FLIRT Loader has applied something to the view. |
 
 The file prompt starts in the folder of the last signature file or folder you
-chose (setting `flirtloader.signatureDirectory`).
+chose (setting `flirt_loader.signatureDirectory`).
 
 Before matching, "Apply", "Apply all signature files in a folder" and
 "Preview" wait for Binary Ninja's initial analysis to finish, so that every
@@ -51,10 +51,10 @@ to it. The report has:
   startup signature file was only matched against entry functions);
 - **Why nothing was applied** when no name was applied: the likely reasons
   from the counts, such as matches below the threshold (lower
-  `flirtloader.minimumConfidence`), functions that already have a name
-  (enable `flirtloader.renameNamedFunctions`), a selected function that is
+  `flirt_loader.minimumConfidence`), functions that already have a name
+  (enable `flirt_loader.renameNamedFunctions`), a selected function that is
   an import stub, or module names that got no function (with
-  `flirtloader.createFunctions` on, because their address is not executable
+  `flirt_loader.createFunctions` on, because their address is not executable
   code or holds an import; with it off, the hint names the setting);
 - tables: applied names (with the function whose match produced each name),
   collisions and conflicts, matches below the confidence threshold, kept
@@ -74,18 +74,24 @@ sidebar to review them.
 
 ## Settings
 
-| Key | Default | Meaning |
-|---|---|---|
-| `flirtloader.minimumConfidence` | 50 | Matches below this confidence (in percent) are not applied; the report lists them. |
-| `flirtloader.renameNamedFunctions` | false | Also rename functions whose current name is not an auto-generated one such as `sub_401000`. When off, the report lists the names that were kept. |
-| `flirtloader.verifyReferences` | true | Reject a module when a name it references differs from the symbol the code actually refers to, and use referenced names that match to tell colliding modules apart. |
-| `flirtloader.applyModuleNames` | true | Apply the other public names of a matched module to the functions that start at their offsets. |
-| `flirtloader.createFunctions` | true | Where a matched module defines a name at an offset that has no function, create a function there (only inside the module and in executable code). |
-| `flirtloader.demangleNames` | true | Show MSVC (`?name@@...`) and Itanium (`_Z...`) mangled names demangled; the mangled name stays the symbol's raw name. |
-| `flirtloader.applyPrototypes` | false | Set the function type an MSVC or Itanium mangled name encodes, for functions without a user-defined type. "Remove applied names and comments" does not revert prototypes; use Edit > Undo for that. |
-| `flirtloader.addComments` | true | Add a function comment for each applied name and for each collision that was not renamed. |
-| `flirtloader.addTags` | true | Tag renamed functions (`FLIRT`) and collisions that need a review (`FLIRT collision`). |
-| `flirtloader.signatureDirectory` | empty | Folder the file and folder prompts start in; updated to the folder of the last signature file or folder you chose. |
+| Key | Title | Default | Meaning |
+|---|---|---|---|
+| `flirt_loader.minimumConfidence` | Minimum confidence (%) | 50 | Matches below this confidence (in percent) are not applied; the report lists them. |
+| `flirt_loader.renameNamedFunctions` | Rename named functions | false | Also rename functions whose current name is not an auto-generated one such as `sub_401000`. When off, the report lists the names that were kept. |
+| `flirt_loader.verifyReferences` | Verify referenced names | true | Reject a module when a name it references differs from the symbol the code actually refers to, and use referenced names that match to tell colliding modules apart. |
+| `flirt_loader.applyModuleNames` | Apply other names of a matched module | true | Apply the other public names of a matched module to the functions that start at their offsets. |
+| `flirt_loader.createFunctions` | Create functions for module names | true | Where a matched module defines a name at an offset that has no function, create a function there (only inside the module and in executable code). |
+| `flirt_loader.demangleNames` | Demangle C++ names | true | Show MSVC (`?name@@...`) and Itanium (`_Z...`) mangled names demangled; the mangled name stays the symbol's raw name. |
+| `flirt_loader.applyPrototypes` | Apply prototypes from mangled names | false | Set the function type an MSVC or Itanium mangled name encodes, for functions without a user-defined type. "Remove applied names and comments" does not revert prototypes; use Edit > Undo for that. |
+| `flirt_loader.addComments` | Add comments | true | Add a function comment for each applied name and for each collision that was not renamed. |
+| `flirt_loader.addTags` | Add tags | true | Tag renamed functions (`FLIRT`) and collisions that need a review (`FLIRT collision`). |
+| `flirt_loader.signatureDirectory` | Signature folder | empty | Folder the file and folder prompts start in; updated to the folder of the last signature file or folder you chose. |
+
+Version 1.0.0 used the keys `flirtloader.<name>` (for example
+`flirtloader.minimumConfidence`). Each setting lists its old key as an alias,
+so Binary Ninja carries values saved under the old keys over to the new keys
+(it rewrites them in its settings file) and nothing has to be set again after
+an upgrade.
 
 ## How matching works
 
@@ -99,7 +105,7 @@ A module from the signature file matches a function when:
 3. every tail byte matches. For `.sig` files these are the bytes `sigmake`
    stored; for `.pat` files every fixed tail byte is checked as long as it
    lies within the first 64 KiB of the function;
-4. with `flirtloader.verifyReferences` on, no referenced name contradicts what
+4. with `flirt_loader.verifyReferences` on, no referenced name contradicts what
    the code refers to. For a reference at offset N the plugin takes the
    instruction covering `function start + N` (also when that address lies in
    another function), follows its code and data references and compares the
@@ -146,7 +152,9 @@ order.
 Names that are still indistinguishable are a **collision**: each confidence
 is divided by the number of names, the function is not renamed, it gets a
 comment and a `FLIRT collision` tag, and the report lists it with the best
-candidate's confidence before that division. If a matched module elsewhere
+candidate's confidence before that division. At most 64 candidate names are
+kept per function (the strongest; the division still counts every name), and
+a report cell shows the first 12 of them. If a matched module elsewhere
 names the same address with one of the candidates (see "module names" below),
 that name is used.
 
@@ -160,30 +168,32 @@ a collision.
 the program's entry functions (entry point, TLS callbacks and similar).
 
 **Which names are applied**: the name at offset 0 of the matched module names
-the function. With `flirtloader.applyModuleNames` on, the module's other
+the function. With `flirt_loader.applyModuleNames` on, the module's other
 public names name the functions at those offsets (only offsets inside the
 module length). Where no function starts at such an offset, one is created
-when `flirtloader.createFunctions` is on and the address is executable code
+when `flirt_loader.createFunctions` is on and the address is executable code
 of the view that does not hold an import or external symbol (the report marks
 it "new function"); otherwise the report lists the name under "Module names
 without a function", with the reason.
 A function's own match wins over a name coming from another module; two
 modules proposing different names for one address cancel each other and are
 reported as a conflict. Functions that already carry a non-default name are
-kept unless `flirtloader.renameNamedFunctions` is on. Import and external
+kept unless `flirt_loader.renameNamedFunctions` is on. Import and external
 stubs are never renamed.
 
 Names are defined as user `LibraryFunctionSymbol`s, also where they replace
 an existing symbol, so Binary Ninja treats the functions as library code.
-Mangled C++ names are demangled (`flirtloader.demangleNames`): the symbol's
+Mangled C++ names are demangled (`flirt_loader.demangleNames`): the symbol's
 short and full names are the demangled ones and its raw name is the mangled
 one. All changes of one run form a single undo step.
 
 ## Undo
 
 Every applied name is recorded in the view's metadata (keys starting with
-`flirt_loader.applied`, saved with the `.bndb`; large sets are split over
-several keys). "Remove applied names and comments" restores the previous
+`flirt_loader.state`, saved with the `.bndb`; large sets are split over
+several keys). Records that version 1.0.0 saved under `flirt_loader.applied`
+are read as well, and the next Apply or Remove moves them to the new key in
+the same undo step. "Remove applied names and comments" restores the previous
 names (re-defining earlier user names, dropping the plugin's symbol where the
 name was auto-generated), deletes the functions FLIRT Loader created, and
 removes the comment lines starting with `[FLIRT]` and the `FLIRT` /
@@ -193,7 +203,7 @@ how many). When names from several signature files were applied, you can
 remove the names of one file only; a collision between several files (its
 comment and tag name all of them) is removed together with any one of them,
 because it no longer holds without that file. Prototypes applied with
-`flirtloader.applyPrototypes` are not reverted by this command; Edit > Undo
+`flirt_loader.applyPrototypes` are not reverted by this command; Edit > Undo
 reverts a whole run, prototypes included.
 
 Up to 2,000,000 undo records are kept; if a view ever exceeds that, the
@@ -237,29 +247,79 @@ result into the same Markdown report the commands show.
   and Xtensa.
 
 The CRC is the one FLIRT uses: CRC-16/X-25 (polynomial 0x1021 reflected,
-initial value 0xFFFF, final XOR 0xFFFF) with the two result bytes swapped, as
-implemented by radare2, nampa and idb2pat. `CRC("123456789") = 0x6E90`.
+initial value 0xFFFF, final XOR 0xFFFF) with the two result bytes swapped, the
+same value radare2, nampa and idb2pat compute. `CRC("123456789") = 0x6E90`.
 
 Hard limits protect against hostile files: 128 MiB per file and per
-decompressed tree, 2,000,000 tree nodes and modules, names up to 16 KiB, tree
-depth up to 128 bytes. Violations are reported as errors; nothing is applied
-from a file that fails to parse.
+decompressed tree, 2,000,000 tree nodes and modules, 4,000,000 public names,
+4,000,000 referenced names and 4,000,000 tail bytes per `.sig` file, names up
+to 16 KiB, tree depth up to 128 bytes; for `.pat` files 2,000,000 patterns,
+4,000,000 names per file and lines of at most 16,777,216 characters (longer
+lines are skipped as malformed). Violations are reported as errors;
+nothing is applied from a file that fails to parse, and a file too large to
+hold in memory is rejected the same way.
 
 ## Limitations
 
 - FLIRT Loader does not resize functions; it only creates functions at the
   other names of a matched module.
-- The `.sig` reader follows the layout documented by radare2's FLIRT
-  implementation. It is tested with hand-assembled files and with files
-  written by this package's own writer; no signature files produced by IDA
-  were available for testing.
+- Signature files in `.sig` format version 11 ("FLIRT 2.0", written by the
+  FLAIR tools of IDA 9.5 and later) are not supported: they are rejected with
+  an error. Hex-Rays' documentation notes that FLAIR's `zipsig` upgrades an
+  older file to version 11 in place, so keep a copy of the original to use it
+  here.
+- The `.sig` reader follows the publicly described layout (see "Prior art").
+  The automated tests use hand-assembled files and files written by this
+  package's own writer; no signature files produced by IDA are bundled with
+  the tests.
 - The ctype fields and the header CRC are read but not used.
 - The file type and operating system checks only cover PE, COFF and ELF views
   and Windows/Unix-like platforms; for other views no check is done. For
   unmapped architectures the processor check is skipped.
-- The core package also contains a `.pat` writer and a `.sig` writer. They
-  are used by the tests (round trips); there is no command for them, and their
-  output has not been checked with IDA's tools.
+- FLIRT Loader does not create signatures. The core package contains a `.pat`
+  writer and a `.sig` writer, but they are used only by the tests (round
+  trips); there is no command for them, and their output has not been checked
+  with IDA's tools.
+
+## Prior art
+
+FLIRT is the work of Hex-Rays, and FLIRT Loader builds on what they and the
+projects below have published. With sincere thanks to:
+
+- **Hex-Rays**, who created FLIRT (Fast Library Identification and
+  Recognition Technology), its `.sig` and `.pat` formats and the FLAIR tools
+  that write them (proprietary, part of IDA). Their article
+  [IDA F.L.I.R.T. Technology: In-Depth](https://docs.hex-rays.com/core/flirt/concepts/ida-f.l.i.r.t.-technology-in-depth)
+  explains the method this tool applies: 32-byte patterns with variant bytes,
+  a tree of patterns, a CRC-16 up to the first variant byte, tail bytes and
+  referenced names. The processor ids come from the public
+  [IDA SDK](https://github.com/HexRaysSA/ida-sdk) (Hex-Rays SA, MIT).
+- **radare2** ([radareorg/radare2](https://github.com/radareorg/radare2),
+  LGPL-3.0), whose FLIRT support (`libr/anal/flirt.c`, by jfrankowski and
+  pancake, building on earlier work by Rheax and LemonBoy) includes the public
+  description of the `.sig` layout that this reader follows.
+  [rizin](https://github.com/rizinorg/rizin) (rizinorg, LGPL-3.0) carries
+  this FLIRT support as well.
+- **NAMPA** ([thebabush/nampa](https://github.com/thebabush/nampa),
+  LGPL-3.0) by thebabush, a Python FLIRT `.sig` parser and matcher that
+  brought FLIRT signatures to Binary Ninja as a plugin long before this one.
+- **idb2pat** from Mandiant's [flare-ida](https://github.com/mandiant/flare-ida)
+  (Apache-2.0, now archived), which writes `.pat` files from an IDA database.
+- Binary Ninja's own signature systems, WARP and the earlier
+  [sigkit](https://github.com/Vector35/sigkit) (Vector35, MIT), are the
+  native way to recognize library functions in Binary Ninja.
+
+FLIRT Loader is a modest, partial and independent helper for the case where
+FLIRT signature files are what you have at hand: it reads `.sig` files of
+versions 5 to 10 and `.pat` files and applies their names inside Binary
+Ninja, with a preview, a report, tags and a revert command (see the sections
+above). It does not create signatures.
+
+No code from these projects is used; this implementation follows the public
+documentation: Hex-Rays' description of the FLIRT technique and the `.sig`
+layout described in radare2's FLIRT implementation. FLIRT Loader is not
+affiliated with or endorsed by Hex-Rays, Vector 35, Mandiant or the authors
+of these projects.
 
 ## Development
 
@@ -269,22 +329,35 @@ compatibility checks and the reports. `flirt_loader/bn_adapter.py` and
 `flirt_loader/plugin.py` are the only modules that import `binaryninja`;
 `flirt_loader/runner.py` runs a whole signature run through the adapter.
 
-Run the tests (Python 3.10 or later, pytest; no Binary Ninja needed - a fake
-`binaryninja` package under `tests/fake_binaryninja` stands in for it):
+Run the tests as CI does (Python 3.10 or later; no Binary Ninja needed - a
+fake `binaryninja` package under `tests/fake_binaryninja` stands in for it):
 
 ```
-python -m pytest
-python -m pytest --cov=flirt_loader/core   # with pytest-cov; fails below 90% line coverage
+python -m pip install pytest "coverage[toml]"
+python -m coverage run -m pytest tests/ -v
+python -m coverage report   # fails below 90% line+branch coverage of flirt_loader/core
 ```
 
 The tests include known-answer vectors (CRC catalogue check values,
 hand-assembled `.sig` files, `.pat` lines of hand-assembled x86 functions),
 round trips through both writers, comparisons of the tree matcher with a
 naive matcher, and seeded fuzzing (`random.Random(42)`, at least 2000
-iterations per parser). When a Binary Ninja installation is found (or
-`BN_INSTALL_DIR` points to one), `tests/test_api_conformance.py` also checks
-the API the plugin uses against the installed Python API sources.
+iterations per parser).
+
+Optional environment variable:
+
+| Variable | Effect |
+|---|---|
+| `BN_INSTALL_DIR` | Binary Ninja install folder for `tests/test_api_conformance.py`, which checks the API the plugin uses against the installed Python API sources (skipped when no installation is found). |
 
 ## License
 
-MIT, Copyright (c) 2026 Kazuma Matsumoto. See [LICENSE](LICENSE).
+The processor ids and names in `flirt_loader/core/arch.py` are those of the
+`PLFM_*` constants of the public IDA SDK (Copyright (c) 2025 Hex-Rays SA, MIT
+License; the full notice is reproduced in that file). The stand-in for the
+Binary Ninja API under `tests/fake_binaryninja` follows the names, signatures
+and enum values of the public Binary Ninja Python API (Copyright (c) 2015-2026
+Vector 35 Inc., MIT License). The test fixture `tests/fixtures/known_functions.pat`
+is synthetic; see `tests/fixtures/PROVENANCE.md`.
+
+MIT, see [LICENSE](LICENSE).

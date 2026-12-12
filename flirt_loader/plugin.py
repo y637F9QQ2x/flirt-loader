@@ -47,18 +47,25 @@ __all__ = [
     "cmd_remove",
     "COMMANDS",
     "SETTINGS",
+    "GROUP",
+    "LEGACY_GROUP",
     "FILE_FILTER",
 ]
 
 _REGISTERED = False
 
-GROUP = "flirtloader"
+#: Settings group; every key is ``flirt_loader.<name>``.
+GROUP = "flirt_loader"
+#: The group version 1.0.0 used.  Every setting lists its old key (``flirtloader.<name>``) under
+#: ``aliases``, Binary Ninja's schema property for deprecated keys: values saved under the old names
+#: keep applying after an upgrade (Binary Ninja 6.0 moves them to the new keys when they are registered).
+LEGACY_GROUP = "flirtloader"
 TITLE = "FLIRT Loader"
 MENU = "FLIRT Loader\\"
 FILE_FILTER = "FLIRT signatures (*.sig *.pat);;All files (*)"
 FILE_PROMPT = "FLIRT signature file (.sig or .pat)"
 FOLDER_PROMPT = "Folder with FLIRT signature files (.sig, .pat)"
-DIRECTORY_KEY = "flirtloader.signatureDirectory"
+DIRECTORY_KEY = f"{GROUP}.signatureDirectory"
 
 _NOT_PERSISTED = ["SettingsProjectScope", "SettingsResourceScope"]
 
@@ -69,59 +76,65 @@ def _setting(title: str, kind: str, default: Any, description: str, **extra: Any
     return properties
 
 
-SETTINGS: Tuple[Tuple[str, dict], ...] = (
-    ("flirtloader.minimumConfidence", _setting(
+#: ``(name, schema)`` of every setting; :data:`SETTINGS` adds the group prefix and the old key as an alias.
+_DEFINITIONS: Tuple[Tuple[str, dict], ...] = (
+    ("minimumConfidence", _setting(
         "Minimum confidence (%)", "number", 50,
         "Matches below this confidence are not applied (the report lists them). Confidence is the number of "
         "verified bytes (fixed pattern bytes, CRC bytes, tail bytes, 8 per verified reference) divided by 32, "
         "capped at 100%.",
         minValue=0, maxValue=100,
     )),
-    ("flirtloader.renameNamedFunctions", _setting(
+    ("renameNamedFunctions", _setting(
         "Rename named functions", "boolean", False,
         "Also rename functions that already have a name other than an auto-generated one such as sub_401000. "
         "When off, the report lists the names that were kept.",
     )),
-    ("flirtloader.verifyReferences", _setting(
+    ("verifyReferences", _setting(
         "Verify referenced names", "boolean", True,
         "Reject a module when a name it references differs from the symbol the code actually refers to. "
         "References to functions this run names are checked against those names; references to unnamed "
         "locations cannot be checked and are accepted.",
     )),
-    ("flirtloader.applyModuleNames", _setting(
+    ("applyModuleNames", _setting(
         "Apply other names of a matched module", "boolean", True,
         "A matched module can define names at other offsets; apply them to the functions that start there. "
         "Not used by \"Apply signature file to current function\".",
     )),
-    ("flirtloader.createFunctions", _setting(
+    ("createFunctions", _setting(
         "Create functions for module names", "boolean", True,
         "When a matched module defines a name at an offset where Binary Ninja has no function, create a function "
         "there (only inside the module, in executable code). \"Remove applied names and comments\" removes "
         "these functions again.",
     )),
-    ("flirtloader.demangleNames", _setting(
+    ("demangleNames", _setting(
         "Demangle C++ names", "boolean", True,
         "Show MSVC (?name@@...) and Itanium (_Z...) names demangled; the mangled name stays the symbol's raw name.",
     )),
-    ("flirtloader.applyPrototypes", _setting(
+    ("applyPrototypes", _setting(
         "Apply prototypes from mangled names", "boolean", False,
         "Set the function type that an MSVC or Itanium mangled name encodes, for functions without a user-defined "
         "type. \"Remove applied names and comments\" does not revert prototypes; use Edit > Undo for that.",
     )),
-    ("flirtloader.addComments", _setting(
+    ("addComments", _setting(
         "Add comments", "boolean", True,
         "Add a function comment for every applied name and for every collision that was not renamed.",
     )),
-    ("flirtloader.addTags", _setting(
+    ("addTags", _setting(
         "Add tags", "boolean", True,
         "Tag renamed functions (\"FLIRT\") and collisions that need a review (\"FLIRT collision\"), so they can be "
         "found in the Tags sidebar.",
     )),
-    (DIRECTORY_KEY, _setting(
+    ("signatureDirectory", _setting(
         "Signature folder", "string", "",
         "Where the signature file and folder prompts start. Updated to the folder of the last signature file or "
         "folder you chose.",
     )),
+)
+
+#: ``(key, schema)`` as registered: ``flirt_loader.<name>``, with the 1.0.0 key ``flirtloader.<name>`` as an alias.
+SETTINGS: Tuple[Tuple[str, dict], ...] = tuple(
+    (f"{GROUP}.{name}", dict(properties, aliases=[f"{LEGACY_GROUP}.{name}"])) for name, properties in _DEFINITIONS
 )
 
 
@@ -130,14 +143,14 @@ SETTINGS: Tuple[Tuple[str, dict], ...] = (
 # ---------------------------------------------------------------------------
 
 _BOOLEAN_OPTIONS = (
-    ("rename_named", "flirtloader.renameNamedFunctions"),
-    ("verify_references", "flirtloader.verifyReferences"),
-    ("apply_module_names", "flirtloader.applyModuleNames"),
-    ("add_comments", "flirtloader.addComments"),
-    ("create_functions", "flirtloader.createFunctions"),
-    ("add_tags", "flirtloader.addTags"),
-    ("demangle_names", "flirtloader.demangleNames"),
-    ("apply_prototypes", "flirtloader.applyPrototypes"),
+    ("rename_named", f"{GROUP}.renameNamedFunctions"),
+    ("verify_references", f"{GROUP}.verifyReferences"),
+    ("apply_module_names", f"{GROUP}.applyModuleNames"),
+    ("add_comments", f"{GROUP}.addComments"),
+    ("create_functions", f"{GROUP}.createFunctions"),
+    ("add_tags", f"{GROUP}.addTags"),
+    ("demangle_names", f"{GROUP}.demangleNames"),
+    ("apply_prototypes", f"{GROUP}.applyPrototypes"),
 )
 
 
@@ -154,7 +167,7 @@ def _get(key: str, getter: str, default: Any) -> Any:
 def read_options() -> Options:
     """Current settings; unreadable values fall back to the defaults."""
     defaults = Options()
-    percent = _get("flirtloader.minimumConfidence", "get_integer", 50)
+    percent = _get(f"{GROUP}.minimumConfidence", "get_integer", 50)
     try:
         percent = max(0, min(100, int(percent)))
     except (TypeError, ValueError):
@@ -352,7 +365,7 @@ def _summary_line(result: RunResult) -> str:
 
 def _run_task(
     bv: Any,
-    paths: List[str],
+    paths: Union[List[str], Callable[[FlirtTask], Optional[List[str]]]],
     title: str,
     *,
     functions: Optional[Callable[[], List[Any]]] = None,
@@ -360,11 +373,20 @@ def _run_task(
     preview: bool = False,
     folder: bool = False,
 ) -> FlirtTask:
-    def work(task: FlirtTask) -> RunResult:
+    """Run signature files in a background task.
+
+    ``paths`` is the list of files, or a function that lists them inside the
+    task (``None``: nothing to run, the function has told the user why).
+    """
+
+    def work(task: FlirtTask) -> Optional[RunResult]:
+        files = paths(task) if callable(paths) else paths
+        if files is None:
+            return None
         options = read_options()
         result = runner.run(
             bv,
-            paths,
+            files,
             options,
             functions=functions() if functions is not None else None,
             single_function=single_function,
@@ -440,21 +462,31 @@ def cmd_apply(bv: Any) -> Optional[FlirtTask]:
 
 
 def cmd_apply_folder(bv: Any) -> Optional[FlirtTask]:
-    """Apply every signature file of a folder, as one combined run."""
+    """Apply every signature file of a folder, as one combined run.
+
+    The folder is listed inside the background task: a slow or large folder
+    (a network share, IDA's ``sig`` folder) never blocks the UI.
+    """
     folder = _ask_folder()
     if folder is None:
         return None
-    try:
-        paths = runner.signature_files_in(folder)
-    except OSError as exc:
-        _error(f"cannot read the folder {folder}: {exc}")
-        return None
-    if not paths:
-        text = runner.empty_folder_message(folder, adapter.view_facts(bv).arch)
-        _message(text, MessageBoxIcon.WarningIcon)
-        adapter.log("warn", text)
-        return None
-    return _run_task(bv, paths, f"Apply {len(paths)} file(s) from {os.path.basename(folder) or folder}", folder=True)
+    label = os.path.basename(folder) or folder
+
+    def list_folder(task: FlirtTask) -> Optional[List[str]]:
+        task.check(f"listing {label}")
+        try:
+            paths = runner.signature_files_in(folder)
+        except OSError as exc:
+            _error(f"cannot read the folder {folder}: {exc}")
+            return None
+        if not paths:
+            text = runner.empty_folder_message(folder, adapter.view_facts(bv).arch)
+            _message(text, MessageBoxIcon.WarningIcon)
+            adapter.log("warn", text)
+            return None
+        return paths
+
+    return _run_task(bv, list_folder, f"Apply the signature files in {label}", folder=True)
 
 
 def cmd_apply_function(bv: Any, func: Any) -> Optional[FlirtTask]:
@@ -495,13 +527,18 @@ def _plural(count: int, word: str) -> str:
     return f"{count} {word}{'' if count == 1 else 's'}"
 
 
-def cmd_remove(bv: Any) -> Tuple[int, int]:
-    """Revert the names, comments, tags and functions this plugin applied to the view (asks first in the UI)."""
+def cmd_remove(bv: Any) -> Optional[FlirtTask]:
+    """Revert the names, comments, tags and functions this plugin applied to the view (asks first in the UI).
+
+    The questions are asked here; the removal itself runs as a cancellable
+    background task (cancelling reverts it completely).  Returns ``None``
+    when there is nothing to remove or the user declined.
+    """
     summary = adapter.records_summary(bv)
     if summary is None:
         adapter.log("info", "nothing to remove: FLIRT Loader has not applied names to this view")
         _message("Nothing to remove: FLIRT Loader has not applied names, comments or tags to this view.")
-        return 0, 0
+        return None
     source: Optional[str] = None
     if _ui():
         sources = sorted(name for name in summary["sources"] if name)
@@ -510,24 +547,31 @@ def cmd_remove(bv: Any) -> Tuple[int, int]:
             choices += [f"{name} ({_plural(summary['sources'][name], 'name')})" for name in sources]
             choice = binaryninja.get_choice_input("Remove the names applied from", TITLE, choices)
             if choice is None:
-                return 0, 0
+                return None
             source = sources[choice - 1] if choice else None
         what = (f"{_plural(summary['sources'].get(source, 0), 'name')} applied from {source}" if source else
                 f"{_plural(summary['renames'], 'name')}, {_plural(summary['comments'], 'comment')} and "
                 f"{_plural(summary['tags'], 'tag')} applied by {TITLE}")
         if not _ask_yes_no(f"Revert the {what}?\n\nNames you changed after FLIRT Loader set them are kept."):
-            return 0, 0
-    outcome = adapter.remove_applied_detailed(bv, source)
-    adapter.log("info", f"restored {outcome.restored} name(s) and cleaned {outcome.cleaned} comment(s)")
-    parts = [f"Restored {_plural(outcome.restored, 'name')}", f"removed {_plural(outcome.cleaned, 'comment')}",
-             f"{_plural(outcome.tags, 'tag')}"]
-    if outcome.functions:
-        parts.append(f"{_plural(outcome.functions, 'created function')}")
-    text = ", ".join(parts[:-1]) + " and " + parts[-1] + "."
-    if outcome.kept:
-        text += f" {_plural(outcome.kept, 'name')} you changed afterwards {'was' if outcome.kept == 1 else 'were'} kept."
-    _message(text)
-    return outcome.pair
+            return None
+
+    def work(task: FlirtTask) -> adapter.RemoveOutcome:
+        outcome = adapter.remove_applied_detailed(
+            bv, source, progress=lambda done, total: task.check(f"reverting ({done}/{total})")
+        )
+        adapter.log("info", f"restored {outcome.restored} name(s) and cleaned {outcome.cleaned} comment(s)")
+        parts = [f"Restored {_plural(outcome.restored, 'name')}", f"removed {_plural(outcome.cleaned, 'comment')}",
+                 f"{_plural(outcome.tags, 'tag')}"]
+        if outcome.functions:
+            parts.append(f"{_plural(outcome.functions, 'created function')}")
+        text = ", ".join(parts[:-1]) + " and " + parts[-1] + "."
+        if outcome.kept:
+            text += (f" {_plural(outcome.kept, 'name')} you changed afterwards "
+                     f"{'was' if outcome.kept == 1 else 'were'} kept.")
+        _message(text)
+        return outcome
+
+    return _start("Remove applied names", work)
 
 
 def _valid_view(bv: Any) -> bool:
@@ -571,10 +615,16 @@ COMMANDS: Tuple[Tuple[str, str, str, Callable[..., Any], Callable[..., bool]], .
 # ---------------------------------------------------------------------------
 
 def _register_settings() -> None:
+    """Register the ``flirt_loader`` group and its settings (safe to call more than once).
+
+    Each schema carries ``aliases`` with the setting's 1.0.0 key (``flirtloader.<name>``), so Binary
+    Ninja keeps applying values saved under the old names; nothing has to be copied by hand.
+    """
     settings = Settings()
     settings.register_group(GROUP, TITLE)
     for key, properties in SETTINGS:
-        if not settings.register_setting(key, json.dumps(properties)):
+        # Binary Ninja returns False for a key that is already registered (a second copy of the plugin, a reload)
+        if not settings.register_setting(key, json.dumps(properties)) and not settings.contains(key):
             adapter.log("warn", f"could not register setting {key}")
 
 

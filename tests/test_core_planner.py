@@ -85,6 +85,18 @@ def test_primary_name_at_an_offset():
     assert plan_renames(states(state(0x1000)), matches, min_confidence=0.5).renames == []
 
 
+def test_primary_name_outside_the_module_is_not_applied():
+    """A public offset past the module length would name (and create) a function in unrelated code."""
+    permissive = lambda address: FunctionState(address, f"sub_{address:x}", True)  # noqa: E731
+    far = {0x1000: [result("_far", offset=0x10000, length=0x20)]}
+    plan = plan_renames(states(state(0x1000)), far, min_confidence=0.5, create_functions=True, state_at=permissive)
+    assert plan.renames == [] and plan.created == 0 and plan.matched == 1
+    assert not any(r.address == 0x11000 for r in plan.renames)
+    inside = {0x1000: [result("_inner", offset=0x10, length=0x40)]}
+    plan = plan_renames(states(state(0x1000)), inside, min_confidence=0.5, create_functions=True, state_at=permissive)
+    assert [(r.address, r.new_name, r.create_function) for r in plan.renames] == [(0x1010, "_inner", True)]
+
+
 def test_direct_match_beats_module_names():
     matches = {
         0x1000: [result("_outer", publics=[(0, "_outer", False), (0x40, "_guess", False)])],

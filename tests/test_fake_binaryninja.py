@@ -121,6 +121,11 @@ def test_settings_validate_like_the_core():
         assert not settings.register_setting(key, json.dumps(properties)), key
     assert not settings.register_setting("grp.json", "{not json")
     assert len(bn.Settings.rejected) == len(rejected) + 1
+    # a second registration of an existing key is refused (like Binary Ninja 6.0), the first one stays
+    assert not settings.register_setting("grp.flag", json.dumps({"title": "t", "type": "boolean", "default": False,
+                                                                 "description": "d"}))
+    assert settings.contains("grp.flag") and bn.Settings.schema["grp.flag"]["default"] is True
+    assert len(bn.Settings.rejected) == len(rejected) + 1
     assert settings.get_bool("grp.flag") is True and settings.get_integer("grp.num") == 5
     assert settings.get_string("grp.text") == "x" and settings.get_string_list("grp.list") == []
     assert settings.get_double("grp.num") == 5.0 and settings.get_json("grp.text") == '"x"'
@@ -131,6 +136,24 @@ def test_settings_validate_like_the_core():
     assert settings.set_string_list("grp.list", ["a"]) and settings.get_string_list("grp.list") == ["a"]
     assert not settings.set_bool("grp.missing", True) and not settings.contains("grp.missing")
     assert settings.get_string("grp.missing") == "" and settings.get_string_list("grp.missing") == []
+
+
+def test_settings_aliases_carry_values_saved_under_deprecated_keys():
+    """Modelled on Binary Ninja 6.0 (checked with private, file-backed Settings instances of the real core)."""
+    settings = bn.Settings()
+    settings.register_group("new", "New")
+    bn.Settings.values["old.limit"] = 7  # saved in the settings file before the setting was renamed
+    schema = {"title": "t", "type": "number", "default": 5, "description": "d", "aliases": ["old.limit"]}
+    assert settings.register_setting("new.limit", json.dumps(schema))
+    assert bn.Settings.values == {"new.limit": 7}  # registering moves the value to the new key
+    assert settings.get_integer("new.limit") == 7 and not settings.contains("old.limit")
+    assert settings.set_integer("new.limit", 9) and settings.get_integer("new.limit") == 9
+    bn.Settings.values["old.limit"] = 11  # an old settings file loaded again: its value wins, as in the core
+    assert settings.get_integer("new.limit") == 11
+    for aliases in ("old.x", ["nodot"], [3], ["new.limit"], ["new.self"]):
+        key = "new.self" if aliases == ["new.self"] else "new.other"
+        bad = dict(schema, aliases=aliases)
+        assert not settings.register_setting(key, json.dumps(bad)), aliases
 
 
 def test_commands_tasks_and_interaction():

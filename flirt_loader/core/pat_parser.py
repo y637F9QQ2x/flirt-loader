@@ -21,9 +21,10 @@ Lines are bounds- and consistency-checked; problems raise
 
 from __future__ import annotations
 
+import itertools
 import re
 from dataclasses import dataclass, field
-from typing import List, NamedTuple, Optional, Tuple
+from typing import Iterator, List, NamedTuple, Optional, Tuple
 
 from .constants import MAX_CRC_LENGTH, PATTERN_LENGTH
 from .errors import ParseError
@@ -39,18 +40,24 @@ __all__ = [
     "MAX_PAT_TEXT_LENGTH",
     "MAX_PAT_ENTRIES",
     "MAX_NAMES_PER_LINE",
+    "MAX_PAT_NAMES_TOTAL",
+    "MAX_PAT_LINE_LENGTH",
     "MAX_TAIL_LENGTH",
 ]
 
 MAX_PAT_TEXT_LENGTH = 256 * 1024 * 1024
 MAX_PAT_ENTRIES = 2_000_000
 MAX_NAMES_PER_LINE = 65_535
+#: Public and referenced names in the whole file.
+MAX_PAT_NAMES_TOTAL = 4_000_000
+#: Longest line (in characters) that is parsed; longer lines are malformed.
+MAX_PAT_LINE_LENGTH = 16 * 1024 * 1024
 MAX_TAIL_LENGTH = 1024 * 1024
 MAX_MODULE_LENGTH = 0xFFFFFFFF
 MAX_OFFSET = 0xFFFFFFFF
 MAX_COLLECTED_ERRORS = 1000
 
-_SEPARATORS = re.compile(r"[ \t]+")
+_TOKEN = re.compile(r"[^ \t]+")
 _HEX_RE = re.compile(r"[0-9A-Fa-f]+")
 
 
@@ -172,29 +179,46 @@ def _hex_field(token: str, max_digits: int, what: str) -> int:
     return int(token, 16)
 
 
+def _line_spans(text: str) -> Iterator[Tuple[int, int]]:
+    """``(start, end)`` of every line, exactly the pieces of ``text.split("\\n")`` without building them."""
+    start = 0
+    while True:
+        end = text.find("\n", start)
+        if end < 0:
+            yield start, len(text)
+            return
+        yield start, end
+        start = end + 1
+
+
 def _parse_line(text: str) -> PatternEntry:
-    tokens = _SEPARATORS.split(text)
-    if len(tokens) < 6:
+    # tokens are produced lazily, so an over-long tail stops the tokenizing early (no whole-line split)
+    tokens = (match.group() for match in _TOKEN.finditer(text))
+    head = list(itertools.islice(tokens, 6))
+    if len(head) < 6:
         raise ParseError("expected a pattern, CRC length, CRC16, module length and at least one public name")
-    leading, mask = parse_hex_pattern(tokens[0], max_bytes=PATTERN_LENGTH, what="leading pattern")
-    crc_len = _hex_field(tokens[1], 2, "CRC length")
-    crc16 = _hex_field(tokens[2], 4, "CRC16")
-    total_len = _hex_field(tokens[3], 8, "module length")
+    leading, mask = parse_hex_pattern(head[0], max_bytes=PATTERN_LENGTH, what="leading pattern")
+    crc_len = _hex_field(head[1], 2, "CRC length")
+    crc16 = _hex_field(head[2], 4, "CRC16")
+    total_len = _hex_field(head[3], 8, "module length")
     publics: List[PublicName] = []
     refs: List[Tuple[int, str]] = []
     tail_tokens: List[str] = []
-    index = 4
-    while index < len(tokens):
-        token = tokens[index]
+    tail_chars = 0
+    rest = itertools.chain(head[4:], tokens)
+    for token in rest:
         if token[0] not in ":^":
             tail_tokens.append(token)
-            index += 1
+            tail_chars += len(token)
+            if tail_chars > 2 * MAX_TAIL_LENGTH:
+                # too long whatever follows: raises the same error the complete tail would
+                parse_hex_pattern("".join(tail_tokens), max_bytes=MAX_TAIL_LENGTH, what="tail")
             continue
         if tail_tokens:
             raise ParseError(f"name marker {token[:20]!r} after the tail bytes")
-        if index + 1 >= len(tokens):
+        name = next(rest, None)
+        if name is None:
             raise ParseError(f"missing name after {token[:20]!r}")
-        name = tokens[index + 1]
         problem = check_pat_name(name)
         if problem:
             raise ParseError(f"invalid name {name[:40]!r}: {problem}")
@@ -209,7 +233,6 @@ def _parse_line(text: str) -> PatternEntry:
             refs.append((-offset if negative else offset, name))
         if len(publics) + len(refs) > MAX_NAMES_PER_LINE:
             raise ParseError(f"more than {MAX_NAMES_PER_LINE} names on one line")
-        index += 2
     if not publics:
         raise ParseError("no public name (':OFFSET name')")
     tail, tail_mask = b"", b""
@@ -246,7 +269,9 @@ def parse_pat(
     :class:`ParseError`.  With ``strict=False`` malformed lines are skipped and
     their messages appended to ``errors`` (at most 1000 are kept).  Parsing
     stops at the ``---`` terminator; a missing terminator is accepted unless
-    ``require_terminator`` is set.  Size limits always raise.
+    ``require_terminator`` is set.  Size limits (file length, number of
+    patterns, names in the file) always raise; a line longer than
+    :data:`MAX_PAT_LINE_LENGTH` characters is a malformed line.
     """
     if not isinstance(text, str):
         raise TypeError(f"parse_pat needs str, not {type(text).__name__}")
@@ -254,34 +279,39 @@ def parse_pat(
         raise ParseError(f"pattern text is {len(text)} characters; the limit is {MAX_PAT_TEXT_LENGTH}")
     entries: List[PatternEntry] = []
     terminated = False
-    for number, raw in enumerate(text.split("\n"), 1):
-        line = raw.strip(" \t\r")
-        if number == 1 and line.startswith("\ufeff"):
-            line = line[1:].strip(" \t\r")
-        if not line:
-            continue
-        if line == "---":
-            terminated = True
-            break
-        try:
-            entry = _parse_line(line)
-        except ParseError as exc:
-            problem = exc.message
-        except ValueError as exc:  # model validation; defensive, the line checks come first
-            problem = str(exc)
+    names = 0
+    for number, (start, end) in enumerate(_line_spans(text), 1):
+        if end - start > MAX_PAT_LINE_LENGTH:
+            problem = f"line longer than {MAX_PAT_LINE_LENGTH} characters"  # not even sliced out
         else:
-            problem = None
-        if problem is not None:
-            located = ParseError(problem, line=number)
-            if strict:
-                raise located
-            if errors is not None and len(errors) < MAX_COLLECTED_ERRORS:
-                errors.append(str(located))
-            continue
-        entry.line = number
-        entries.append(entry)
-        if len(entries) > max_entries:
-            raise ParseError(f"more than {max_entries} patterns", line=number)
+            line = text[start:end].strip(" \t\r")
+            if number == 1 and line.startswith("\ufeff"):
+                line = line[1:].strip(" \t\r")
+            if not line:
+                continue
+            if line == "---":
+                terminated = True
+                break
+            try:
+                entry = _parse_line(line)
+            except ParseError as exc:
+                problem = exc.message
+            except ValueError as exc:  # model validation; defensive, the line checks come first
+                problem = str(exc)
+            else:
+                entry.line = number
+                entries.append(entry)
+                if len(entries) > max_entries:
+                    raise ParseError(f"more than {max_entries} patterns", line=number)
+                names += len(entry.publics) + len(entry.ref_names)
+                if names > MAX_PAT_NAMES_TOTAL:
+                    raise ParseError(f"more than {MAX_PAT_NAMES_TOTAL} names in the file", line=number)
+                continue
+        located = ParseError(problem, line=number)
+        if strict:
+            raise located
+        if errors is not None and len(errors) < MAX_COLLECTED_ERRORS:
+            errors.append(str(located))
     if require_terminator and not terminated:
         raise ParseError("missing '---' terminator line")
     return entries

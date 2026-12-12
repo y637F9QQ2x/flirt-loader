@@ -341,7 +341,7 @@ def test_remove_applied_handles_odd_records():
     assert any("could not remove the undo records" in line for level, line, _ in bn.LOG if level == "debug")
 
 
-@pytest.mark.parametrize("previous_type", [None, [1], {"x": 1}, "x"])
+@pytest.mark.parametrize("previous_type", [None, [1], {"x": 1}, "x", float("inf"), float("-inf"), float("nan")])
 def test_remove_applied_tolerates_a_malformed_previous_type(previous_type):
     bv = build_view()
     bv.store_metadata(adapter.METADATA_KEY, {"renames": [

@@ -1,7 +1,9 @@
 """FLIRT format constants and flag tables.
 
-Values follow the layout documented by radare2 (``libr/anal/flirt.c``) and the
-IDA SDK headers it was derived from.
+The numeric values are facts of the ``.sig`` format as it is publicly
+described (see the README's "Prior art" section for the sources that are
+gratefully credited); the identifiers and the descriptive texts are this
+package's own.  No code from any other implementation is used.
 """
 
 from __future__ import annotations
@@ -18,8 +20,8 @@ __all__ = [
     "MAX_CRC_LENGTH",
     "MAX_NODE_LENGTH",
     "Feature",
-    "ParseFlag",
-    "FunctionFlag",
+    "ModuleFlag",
+    "NameFlag",
     "FILE_TYPES",
     "OS_TYPES",
     "APP_TYPES",
@@ -43,27 +45,27 @@ class Feature(enum.IntFlag):
     """``features`` field of the ``.sig`` header."""
 
     STARTUP = 0x01
-    CTYPE_CRC = 0x02
-    TWO_BYTE_CTYPE = 0x04
-    ALT_CTYPE_CRC = 0x08
+    CTYPE_CHECKSUM = 0x02
+    WIDE_CTYPE = 0x04
+    ALT_CTYPE_CHECKSUM = 0x08
     COMPRESSED = 0x10
 
 
-class ParseFlag(enum.IntFlag):
-    """Control byte that terminates every public name inside a ``.sig`` leaf."""
+class ModuleFlag(enum.IntFlag):
+    """Control byte after every public name inside a ``.sig`` leaf (what follows it)."""
 
-    MORE_PUBLIC_NAMES = 0x01
-    READ_TAIL_BYTES = 0x02
-    READ_REFERENCED_FUNCTIONS = 0x04
-    MORE_MODULES_WITH_SAME_CRC = 0x08
-    MORE_MODULES = 0x10
+    MORE_NAMES = 0x01  # another public name of the same module follows
+    HAS_TAIL_BYTES = 0x02  # the module's tail bytes follow its last name
+    HAS_REFERENCES = 0x04  # the module's referenced names follow
+    MORE_SAME_CRC = 0x08  # another module with the same CRC length and value follows
+    MORE_CRC_GROUPS = 0x10  # another CRC group of the same leaf follows
 
 
-class FunctionFlag(enum.IntFlag):
+class NameFlag(enum.IntFlag):
     """Optional flag byte in front of a public name."""
 
-    LOCAL = 0x02  # static (file-local) function
-    UNRESOLVED_COLLISION = 0x08  # sigmake left a collision unresolved
+    LOCAL = 0x02  # a file-local (static) name
+    COLLISION = 0x08  # the signature tools could not tell this module apart from another one
 
 
 FILE_TYPES: Mapping[int, str] = MappingProxyType({
@@ -118,9 +120,9 @@ APP_TYPES: Mapping[int, str] = MappingProxyType({
 
 FEATURES: Mapping[int, str] = MappingProxyType({
     int(Feature.STARTUP): "startup",
-    int(Feature.CTYPE_CRC): "ctype CRC",
-    int(Feature.TWO_BYTE_CTYPE): "2-byte ctype",
-    int(Feature.ALT_CTYPE_CRC): "alternative ctype CRC",
+    int(Feature.CTYPE_CHECKSUM): "ctype CRC",
+    int(Feature.WIDE_CTYPE): "2-byte ctype",
+    int(Feature.ALT_CTYPE_CHECKSUM): "alternative ctype CRC",
     int(Feature.COMPRESSED): "compressed",
 })
 

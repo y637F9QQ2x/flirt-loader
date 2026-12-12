@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import os
+import posixpath
+import types
 
 import pytest
 
@@ -56,9 +58,9 @@ def test_read_options_covers_every_setting(plugin_env):
     assert (options.create_functions, options.add_tags, options.demangle_names, options.apply_prototypes) == (
         True, True, True, False
     )
-    for key in ("flirtloader.createFunctions", "flirtloader.addTags", "flirtloader.demangleNames"):
+    for key in ("flirt_loader.createFunctions", "flirt_loader.addTags", "flirt_loader.demangleNames"):
         _set(key, False)
-    _set("flirtloader.applyPrototypes", True)
+    _set("flirt_loader.applyPrototypes", True)
     options = plugin_env.read_options()
     assert (options.create_functions, options.add_tags, options.demangle_names, options.apply_prototypes) == (
         False, False, False, True
@@ -69,6 +71,19 @@ def test_signature_files_in(folder):
     assert [os.path.basename(path) for path in runner.signature_files_in(folder)] == [
         "arm.sig", "corrupt.sig", "known.pat", "Known.SIG"
     ]
+
+
+@pytest.mark.parametrize("order", [["b.sig", "a.sig", "A.sig"], ["A.sig", "b.sig", "a.sig"], ["a.sig", "A.sig", "b.sig"]])
+def test_folder_listings_do_not_depend_on_the_listdir_order(monkeypatch, order):
+    """os.listdir order is arbitrary on Linux file systems: names differing only in case still sort the same."""
+    def listdir(directory):
+        return list(order) if directory == "root" else ["x.sig"]
+
+    fake_path = types.SimpleNamespace(join=posixpath.join, basename=posixpath.basename,
+                                      isfile=lambda path: True, isdir=lambda path: True)
+    monkeypatch.setattr(runner, "os", types.SimpleNamespace(listdir=listdir, path=fake_path))
+    assert runner.signature_files_in("root") == ["root/A.sig", "root/a.sig", "root/b.sig"]
+    assert runner.signature_subfolders("root") == [("root/A.sig", 1), ("root/a.sig", 1), ("root/b.sig", 1)]
 
 
 def test_apply_folder_combines_the_files(plugin_env, folder):
@@ -97,11 +112,34 @@ def test_apply_folder_without_files_or_choice(plugin_env, tmp_path):
     bn.UI_ENABLED = True
     assert plugin_env.cmd_apply_folder(build_view()) is None  # dialog cancelled
     bn.queue_response("directory", str(tmp_path))
-    assert plugin_env.cmd_apply_folder(build_view()) is None
+    task = plugin_env.cmd_apply_folder(build_view())  # the folder is listed inside the task: nothing to run
+    assert task.outcome is None and task.error is None
     assert "contains no .sig or .pat files" in bn.MESSAGES[-1][1]
     bn.queue_response("directory", str(tmp_path / "missing"))
-    assert plugin_env.cmd_apply_folder(build_view()) is None
+    task = plugin_env.cmd_apply_folder(build_view())
+    assert task.outcome is None and task.error is None
     assert "cannot read the folder" in bn.MESSAGES[-1][1]
+
+
+def test_apply_folder_lists_the_folder_inside_the_background_task(plugin_env, folder, monkeypatch):
+    """Listing (and stat-ing) a folder can be slow: it happens in the task, never before it starts."""
+    listed = []
+    real = runner.signature_files_in
+
+    def listing(directory):
+        listed.append(len(bn.BackgroundTaskThread.started))
+        return real(directory)
+
+    monkeypatch.setattr(runner, "signature_files_in", listing)
+    bn.queue_response("directory", folder)
+    task = plugin_env.cmd_apply_folder(build_view())
+    assert listed == [1] and bn.BackgroundTaskThread.started == [task]
+    assert task.outcome is not None and any(item.used for item in task.outcome.files)
+    bn.queue_response("directory", os.path.join(folder, "nested.sig"))  # an empty folder
+    listed.clear()
+    task = plugin_env.cmd_apply_folder(build_view())
+    assert listed == [2] and task.outcome is None
+    assert any(level == "warn" and "contains no .sig or .pat files" in line for level, line, _ in bn.LOG)
 
 
 def test_preview_changes_nothing(plugin_env, pat_file):
@@ -138,12 +176,12 @@ def test_current_function_command_changes_only_that_function(plugin_env, tmp_pat
     result = plugin_env.cmd_apply(bv).outcome
     assert [(r.address, r.create_function) for r in result.applied] == [(WRAPPER_AT + 8, True)]
     assert bv.get_function_at(WRAPPER_AT + 8).name == "_wrapper_tail"
-    assert plugin_env.cmd_remove(bv) == (2, 2)
+    assert plugin_env.cmd_remove(bv).outcome.pair == (2, 2)
     assert bv.get_function_at(WRAPPER_AT + 8) is None
 
 
 def test_function_creation_can_be_turned_off(plugin_env, tmp_path):
-    _set("flirtloader.createFunctions", False)
+    _set("flirt_loader.createFunctions", False)
     bv = build_view()
     bn.queue_response("open_filename", _module_pat(tmp_path))
     result = plugin_env.cmd_apply(bv).outcome
@@ -168,18 +206,46 @@ def test_remove_asks_first_and_reports(plugin_env, pat_file):
     plugin_env.cmd_apply(bv)
     bn.MESSAGES.clear()
     bn.queue_response("message_box", bn.MessageBoxButtonResult.NoButton)
-    assert plugin_env.cmd_remove(bv) == (0, 0)
+    assert plugin_env.cmd_remove(bv) is None  # declined: no task is started
+    assert all(task.title != "Remove applied names" for task in bn.BackgroundTaskThread.started)
     assert "Revert the 3 names, 3 comments and 3 tags applied by FLIRT Loader?" in bn.MESSAGES[0][1]
     assert _names(bv)[STRLEN_AT] == "_my_strlen"
     bv.get_function_at(COPY_AT).name = "mine"
-    assert plugin_env.cmd_remove(bv) == (2, 3)
+    task = plugin_env.cmd_remove(bv)
+    assert task.outcome.pair == (2, 3) and task.error is None
     assert bn.MESSAGES[-1][1] == (
         "Restored 2 names, removed 3 comments and 3 tags. 1 name you changed afterwards was kept."
     )
     assert _names(bv)[STRLEN_AT] == "sub_401000" and _names(bv)[COPY_AT] == "mine"
     assert plugin_env._has_records(bv) is False and plugin_env._has_records(None) is False
-    assert plugin_env.cmd_remove(bv) == (0, 0)
+    assert plugin_env.cmd_remove(bv) is None
     assert bn.MESSAGES[-1][1].startswith("Nothing to remove")
+
+
+def test_remove_runs_in_a_cancellable_task_that_reverts_completely(plugin_env, pat_file, monkeypatch):
+    """Cancelling "Remove" part-way reverts everything it already did (one undo transaction)."""
+    bn.UI_ENABLED = True
+    bv = build_view()
+    bn.queue_response("open_filename", pat_file)
+    plugin_env.cmd_apply(bv)
+    before = (_names(bv), {func.start: func.comment for func in bv.functions}, dict(bv.metadata))
+    bn.MESSAGES.clear()
+    bn.BackgroundTaskThread.auto_cancel_after = 0  # cancelled at the first progress report
+    task = plugin_env.cmd_remove(bv)
+    assert task.outcome is None and task.error is None and bv.rollbacks == 1
+    assert bn.MESSAGES[-1][1] == "Remove applied names: cancelled. Nothing was changed."
+    assert (_names(bv), {func.start: func.comment for func in bv.functions}, dict(bv.metadata)) == before
+    # with a report after every record, cancel once comments, tags and one name have been reverted
+    monkeypatch.setattr(adapter, "REMOVE_PROGRESS_INTERVAL", 1)
+    bn.BackgroundTaskThread.auto_cancel_after = 8
+    task = plugin_env.cmd_remove(bv)
+    assert task.outcome is None and bv.rollbacks == 2
+    assert task.progress_history[:3] == ["FLIRT Loader: reverting (0/9)", "FLIRT Loader: reverting (1/9)",
+                                         "FLIRT Loader: reverting (2/9)"]
+    assert (_names(bv), {func.start: func.comment for func in bv.functions}, dict(bv.metadata)) == before
+    bn.BackgroundTaskThread.auto_cancel_after = None
+    assert plugin_env.cmd_remove(bv).outcome.pair == (3, 3)
+    assert _names(bv)[STRLEN_AT] == "sub_401000"
 
 
 def test_remove_can_pick_one_signature_file(plugin_env, folder, pat_file, tmp_path):
@@ -190,16 +256,16 @@ def test_remove_can_pick_one_signature_file(plugin_env, folder, pat_file, tmp_pa
     plugin_env.apply_signatures(bv, [pat_file, str(other)])  # tie: names from known.pat
     adapter.apply_plan(bv, adapter.Plan(renames=[adapter.PlannedRename(
         NAMED_AT, "main", "_from_other", 1.0, NAMED_AT, False, False, "copy_only.pat")]), source="x")
-    assert plugin_env.cmd_remove(bv) == (0, 0)  # the choice was cancelled
+    assert plugin_env.cmd_remove(bv) is None  # the choice was cancelled
     assert _names(bv)[NAMED_AT] == "_from_other" and bn.MESSAGES == []
     bn.queue_response("choice", 1)  # 0 = all files, then the files by name
-    assert plugin_env.cmd_remove(bv) == (1, 1)
+    assert plugin_env.cmd_remove(bv).outcome.pair == (1, 1)
     assert bn.CHOICES[1][0].startswith("All signature files (4 names)")
     assert bn.CHOICES[1][1:] == ["copy_only.pat (1 name)", "known.pat (3 names)"]
     assert _names(bv)[NAMED_AT] == "main" and _names(bv)[STRLEN_AT] == "_my_strlen"
     assert "Revert the 1 name applied from copy_only.pat?" in bn.MESSAGES[0][1]
     bn.queue_response("choice", 0)  # all files: only known.pat is left anyway, so no choice is offered
-    assert plugin_env.cmd_remove(bv) == (3, 3)
+    assert plugin_env.cmd_remove(bv).outcome.pair == (3, 3)
     assert len(bn.CHOICES) == 2 and _names(bv)[STRLEN_AT] == "sub_401000"
 
 
@@ -373,7 +439,7 @@ def test_references_to_functions_named_by_the_same_run_resolve_collisions(plugin
 
 
 def test_without_reference_checks_the_callers_stay_apart(plugin_env, tmp_path):
-    _set("flirtloader.verifyReferences", False)
+    _set("flirt_loader.verifyReferences", False)
     bv = _callee_view()
     result = plugin_env.apply_signatures(bv, _callee_pat(tmp_path))
     assert result.passes == 1
@@ -513,20 +579,20 @@ def test_dropped_names_with_function_creation_on_explain_the_real_reason(plugin_
     for text in (first, markdown):
         section = text.split("## Module names without a function")[1]
         assert "not executable code of this binary" in section
-        assert "flirtloader.createFunctions" not in text
+        assert "flirt_loader.createFunctions" not in text
     hints = markdown.split("## Why nothing was applied")[1].split("##")[0]
     assert "1 module name(s) were not applied" in hints and "not executable code" in hints
 
 
 def test_dropped_names_with_function_creation_off_name_the_setting(plugin_env, tmp_path):
     bn.UI_ENABLED = True
-    _set("flirtloader.createFunctions", False)
+    _set("flirt_loader.createFunctions", False)
     bv = build_view()
     bn.queue_response("open_filename", _module_pat(tmp_path))
     plugin_env.cmd_apply(bv)
     (_, markdown, _), = bv.reports
     section = markdown.split("## Module names without a function")[1]
-    assert "enable \"Create functions for module names\" (`flirtloader.createFunctions`)" in section
+    assert "enable \"Create functions for module names\" (`flirt_loader.createFunctions`)" in section
     assert "applyModuleNames" not in section
 
 
@@ -544,7 +610,7 @@ def test_the_current_function_command_explains_names_for_other_addresses(plugin_
     assert [(d.address, d.name) for d in result.plan.dropped] == [(WRAPPER_AT + 8, "_wrapper_tail")]
     (_, markdown, _), = bv.reports
     hints = markdown.split("## Why nothing was applied")[1]
-    assert "changes only the selected function" in hints and "flirtloader.createFunctions" not in markdown
+    assert "changes only the selected function" in hints and "flirt_loader.createFunctions" not in markdown
     assert bv.get_function_at(WRAPPER_AT + 8) is None
 
 
@@ -622,7 +688,8 @@ def test_signature_subfolders_skips_unreadable_ones(tmp_path, monkeypatch):
 def test_folder_command_on_ida_sig_root_points_to_the_subfolder(plugin_env, ida_sig_root):
     bn.UI_ENABLED = True
     bn.queue_response("directory", str(ida_sig_root))
-    assert plugin_env.cmd_apply_folder(build_view()) is None
+    task = plugin_env.cmd_apply_folder(build_view())
+    assert task.outcome is None and task.error is None  # nothing was run
     text = bn.MESSAGES[-1][1]
     assert "Subfolders are not searched" in text and str(ida_sig_root / "pc") in text
     assert any(level == "warn" and "Subfolders are not searched" in line for level, line, _ in bn.LOG)

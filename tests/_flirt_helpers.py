@@ -3,9 +3,10 @@
 * :func:`oracle_flirt_crc16` computes the FLIRT CRC with the standard
   library's CRC-CCITT (``binascii.crc_hqx``) plus bit reflection, not with
   ``flirt_loader.core.crc16``.
-* :func:`make_pat_line` turns function bytes into a ``.pat`` line following
-  the logic of FireEye FLARE's ``idb2pat.py`` (pattern padded to 32 bytes,
-  CRC block up to the first variant byte or 255 bytes, tail = the rest).
+* :func:`make_pat_line` turns function bytes into a ``.pat`` line, written
+  from the ``.pat`` line layout (see ``flirt_loader/core/pat_parser.py``):
+  leading pattern padded to 32 bytes, CRC block up to the first relocated
+  byte or 255 bytes, tail = the rest.
 * :func:`naive_match` is a deliberately simple linear matcher used to
   cross-check the tree matcher.
 """
@@ -44,32 +45,36 @@ def make_pat_line(
     publics: Sequence[PublicSpec],
     refs: Sequence[Tuple[int, str]] = (),
 ) -> str:
-    """idb2pat-style line for ``code`` whose bytes at ``variant`` positions are relocated."""
-    variant = set(variant)
-    size = len(code)
-    pattern = "".join(".." if i in variant or i >= size else f"{code[i]:02X}" for i in range(32))
-    if size > 32:
-        loc = 32
-        while loc < min(size, 32 + 255) and loc not in variant:
-            loc += 1
-        alen = loc - 32
-        crc = oracle_flirt_crc16(code[32:loc])
-    else:
-        loc = size
-        alen = 0
-        crc = 0
-    parts = [pattern, f"{alen:02X}", f"{crc:04X}", f"{size:04X}"]
+    """The ``.pat`` line of ``code`` whose bytes at the ``variant`` offsets are relocated.
+
+    Fields: the leading pattern (the first 32 bytes; ``..`` for a relocated
+    byte and past the end of ``code``), the CRC length and CRC-16 of the
+    bytes after the pattern up to the first relocated byte (at most 255
+    bytes), the module length, the public names (``:offset`` or
+    ``:offset@`` for a local name), the referenced names (``^offset`` or
+    ``^-offset``) and the bytes after the CRC block as the tail.
+    """
+    relocated = set(variant)
+
+    def hex_bytes(start: int, stop: int) -> str:
+        return "".join(
+            ".." if index in relocated or index >= len(code) else f"{code[index]:02X}" for index in range(start, stop)
+        )
+
+    crc_limit = min(len(code), 32 + 255)
+    crc_end = next((index for index in range(32, crc_limit) if index in relocated), crc_limit)
+    crc_length = max(0, crc_end - 32)
+    fields = [hex_bytes(0, 32), f"{crc_length:02X}", f"{oracle_flirt_crc16(code[32:32 + crc_length]):04X}",
+              f"{len(code):04X}"]
     for public in publics:
-        offset, name = public[0], public[1]
         local = len(public) > 2 and public[2]
-        parts.append(f":{offset:04X}{'@' if local else ''}")
-        parts.append(name)
+        fields += [f":{public[0]:04X}{'@' if local else ''}", public[1]]
     for offset, name in refs:
-        parts.append(f"^-{-offset:04X}" if offset < 0 else f"^{offset:04X}")
-        parts.append(name)
-    if loc < size:
-        parts.append("".join(".." if i in variant else f"{code[i]:02X}" for i in range(loc, size)))
-    return " ".join(parts)
+        fields += [f"^-{-offset:04X}" if offset < 0 else f"^{offset:04X}", name]
+    tail_start = max(crc_end, 32)
+    if tail_start < len(code):
+        fields.append(hex_bytes(tail_start, len(code)))
+    return " ".join(fields)
 
 
 # ---------------------------------------------------------------------------

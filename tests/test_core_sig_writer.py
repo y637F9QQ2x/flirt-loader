@@ -71,7 +71,7 @@ def test_sig_from_patterns_layout():
     header = sig.header
     assert sig.arch == "ARM" and header.arch_id == 13
     assert (header.file_types, header.os_types, header.app_types) == (0x800, 2, 0x104)
-    assert (header.n_functions, header.old_n_functions, header.pattern_size, header.features) == (5, 5, 32, 0)
+    assert (header.module_count, header.short_module_count, header.pattern_length, header.features) == (5, 5, 32, 0)
     shared, ret = sig.tree.children[0], sig.tree.children[1]
     assert shared.pattern == bytes(range(4))
     leaf = shared.children[0]
@@ -143,7 +143,7 @@ def test_long_reference_names_use_the_escaped_length():
     module = SigModule(0, 0, 4, [SigPublic(0, "_f")], [], [SigReference(-2, name)])
     sig = SigFile(10, "386", SigNode(b"", b"", [SigNode(b"\x90", b"\xff", [], [module])], []))
     data = write_sig(sig)
-    assert b"\x00\x81\x2d" + name.encode() + b"\x00" in data  # 0, multiple_bytes(301), name, NUL
+    assert b"\x00\x81\x2d" + name.encode() + b"\x00" in data  # 0, packed32(301), name, NUL
     assert parse_sig(data) == sig
 
 
@@ -227,9 +227,9 @@ def test_write_rejects_unrepresentable_models(what, breaker):
 @pytest.mark.parametrize(
     "what, breaker",
     [
-        ("n_functions", lambda s: setattr(s.header, "n_functions", 1)),
-        ("pattern_size", lambda s: setattr(s.header, "pattern_size", 32)),
-        ("unknown", lambda s: setattr(s.header, "unknown", 1)),
+        ("module_count", lambda s: setattr(s.header, "module_count", 1)),
+        ("pattern_length", lambda s: setattr(s.header, "pattern_length", 32)),
+        ("reserved", lambda s: setattr(s.header, "reserved", 1)),
         ("two tails", lambda s: setattr(_module(s), "tail_bytes", [TailByte(0, 0), TailByte(1, 1)])),
         ("two references", lambda s: setattr(_module(s), "references", [SigReference(0, "_a")] * 2)),
         ("offset beyond 0x7fff", lambda s: setattr(_module(s), "length", 0x8000)),
@@ -298,13 +298,13 @@ def random_sig(rng):
         os_types=rng.randrange(1 << 16),
         app_types=rng.randrange(1 << 16),
         features=rng.randrange(1 << 16),
-        old_n_functions=rng.randrange(1 << 16),
-        crc16=rng.randrange(1 << 16),
+        short_module_count=rng.randrange(1 << 16),
+        header_crc=rng.randrange(1 << 16),
         ctype=bytes(rng.randrange(256) for _ in range(12)),
-        ctypes_crc16=rng.randrange(1 << 16),
-        n_functions=rng.randrange(1 << 32) if version >= 6 else 0,
-        pattern_size=rng.randrange(1 << 16) if version >= 8 else 0,
-        unknown=rng.randrange(1 << 16) if version >= 10 else 0,
+        ctype_checksum=rng.randrange(1 << 16),
+        module_count=rng.randrange(1 << 32) if version >= 6 else 0,
+        pattern_length=rng.randrange(1 << 16) if version >= 8 else 0,
+        reserved=rng.randrange(1 << 16) if version >= 10 else 0,
     )
     library = "".join(rng.choice(_NAME_CHARS) for _ in range(rng.randrange(0, 40)))
     return SigFile(version, arch_name(arch_id), tree, header, library)

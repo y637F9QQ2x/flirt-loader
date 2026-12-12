@@ -9,8 +9,8 @@ from flirt_loader.core.constants import (
     FILE_TYPES,
     OS_TYPES,
     Feature,
-    FunctionFlag,
-    ParseFlag,
+    NameFlag,
+    ModuleFlag,
     describe_flags,
 )
 
@@ -47,9 +47,9 @@ def test_compatibility():
 
 def test_flag_values():
     assert Feature.COMPRESSED == 0x10 and Feature.STARTUP == 0x01
-    assert (ParseFlag.MORE_PUBLIC_NAMES, ParseFlag.READ_TAIL_BYTES, ParseFlag.READ_REFERENCED_FUNCTIONS,
-            ParseFlag.MORE_MODULES_WITH_SAME_CRC, ParseFlag.MORE_MODULES) == (1, 2, 4, 8, 0x10)
-    assert (FunctionFlag.LOCAL, FunctionFlag.UNRESOLVED_COLLISION) == (2, 8)
+    assert (ModuleFlag.MORE_NAMES, ModuleFlag.HAS_TAIL_BYTES, ModuleFlag.HAS_REFERENCES,
+            ModuleFlag.MORE_SAME_CRC, ModuleFlag.MORE_CRC_GROUPS) == (1, 2, 4, 8, 0x10)
+    assert (NameFlag.LOCAL, NameFlag.COLLISION) == (2, 8)
 
 
 def test_describe_flags():

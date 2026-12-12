@@ -1,26 +1,33 @@
 """Parser for IDA FLIRT ``.sig`` files, versions 5 to 10.
 
-Layout (as documented by radare2's ``libr/anal/flirt.c``; integers in the
-header are little-endian, those in the tree big-endian or variable length):
+This is an independent implementation of the publicly described ``.sig``
+layout (the README's "Prior art" section credits the descriptions it relies
+on); no code from another implementation is used.  The layout, in this
+package's own terms (header integers little-endian, tree integers big-endian
+or prefix-coded, see :mod:`.bytereader`):
 
-* header: ``"IDASGN"``, version (u8), arch (u8), file_types (u32),
-  os_types (u16), app_types (u16), features (u16), old_n_functions (u16),
-  crc16 (u16), ctype (12 bytes), library_name_len (u8), ctypes_crc16 (u16);
-  version >= 6 adds n_functions (u32), >= 8 pattern_size (u16), >= 10 one
-  more u16; then the library name.
-* the rest is the tree, compressed when ``features & 0x10`` (raw deflate for
-  versions 5-6, zlib for 7+; the stream type is detected from the zlib header
-  and both are tried).
-* tree: ``multiple_bytes`` child count; 0 means "leaf".  Every child is
-  length (u8), variant mask (``max_2_bytes`` for length < 0x10,
-  ``multiple_bytes`` up to 0x20, two of them up to 0x40; MSB = first byte,
-  set bit = wildcard), the non-wildcard bytes, then its own subtree.
-* leaf: groups of (crc_len u8, crc16 u16be) followed by modules: length,
-  public names (delta-coded offsets, optional flag byte < 0x20, name bytes
-  >= 0x20, terminated by a parse-flag byte), optional tail bytes and
-  referenced names.  Offsets and lengths are ``multiple_bytes`` from version
-  9 on and ``max_2_bytes`` before; before version 8 a module has at most one
-  tail byte and one reference (no count byte).
+* header: the magic ``"IDASGN"``, the version (u8), the processor id (u8),
+  file types (u32), operating systems (u16), application types (u16),
+  features (u16), a 16-bit module count, a header CRC (u16), 12 ctype bytes,
+  the length of the library name (u8) and a ctype CRC (u16); version 6 and
+  later add a 32-bit module count, version 8 the pattern length (u16) and
+  version 10 one reserved u16; the library name follows.
+* the rest is the tree, deflated when the "compressed" feature bit is set
+  (raw deflate for versions 5-6 and zlib for 7 and later; the stream type is
+  detected from the zlib header and both are tried).
+* a node list starts with a ``packed32`` count; 0 means that the node holds
+  modules instead of children.  Each child node is: its pattern length (u8),
+  a wildcard bit mask (``packed15`` below 16 bytes, ``packed32`` up to 32
+  bytes, two ``packed32`` halves up to 64; the first byte's bit is the most
+  significant one), the bytes that are not wildcards, then its own node list.
+* a module list is a sequence of CRC groups (CRC length u8, CRC-16 u16be),
+  each followed by its modules: the module length, the public names
+  (offsets as deltas, an optional flag byte below 0x20, name bytes of 0x20
+  and above, then a control byte, see :class:`~.constants.ModuleFlag`), the
+  tail bytes and the referenced names when the control byte announces them.
+  Offsets and lengths are ``packed32`` from version 9 on and ``packed15``
+  before; before version 8 a module holds at most one tail byte and one
+  referenced name, without a count byte.
 
 Every read is bounds-checked, every count is capped and the tree is walked
 iteratively, so malformed input raises :class:`ParseError` and nothing else.
@@ -42,7 +49,7 @@ from .constants import (
     MIN_SIG_VERSION,
     SIG_MAGIC,
     Feature,
-    ParseFlag,
+    ModuleFlag,
 )
 from .errors import ParseError
 from .names import MAX_NAME_LENGTH
@@ -83,7 +90,12 @@ _MAX_OFFSET = 0xFFFFFFFF
 
 @dataclass(frozen=True)
 class SigLimits:
-    """Hard caps applied while parsing (all exceeded limits raise ParseError)."""
+    """Hard caps applied while parsing (all exceeded limits raise ParseError).
+
+    The ``*_total`` fields cap the whole file: a public name, a reference or a
+    tail byte takes only 2-3 bytes, so a compressed tree could otherwise
+    expand into tens of millions of objects.
+    """
 
     max_input: int = 128 * 1024 * 1024
     max_decompressed: int = 128 * 1024 * 1024
@@ -92,6 +104,9 @@ class SigLimits:
     max_publics_per_module: int = 65_535
     max_name_length: int = MAX_NAME_LENGTH
     max_depth: int = 2 * MAX_NODE_LENGTH
+    max_publics_total: int = 4_000_000
+    max_references_total: int = 4_000_000
+    max_tail_bytes_total: int = 4_000_000
 
 
 DEFAULT_LIMITS = SigLimits()
@@ -126,17 +141,17 @@ def parse_sig_header(data: BytesLike) -> Tuple[SigHeader, str, int]:
     header.os_types = reader.u16le()
     header.app_types = reader.u16le()
     header.features = reader.u16le()
-    header.old_n_functions = reader.u16le()
-    header.crc16 = reader.u16le()
+    header.short_module_count = reader.u16le()
+    header.header_crc = reader.u16le()
     header.ctype = reader.read(12)
     name_length = reader.u8()
-    header.ctypes_crc16 = reader.u16le()
+    header.ctype_checksum = reader.u16le()
     if version >= 6:
-        header.n_functions = reader.u32le()
+        header.module_count = reader.u32le()
     if version >= 8:
-        header.pattern_size = reader.u16le()
+        header.pattern_length = reader.u16le()
     if version >= 10:
-        header.unknown = reader.u16le()
+        header.reserved = reader.u16le()
     library_name = decode_name(reader.read(name_length))
     return header, library_name, reader.pos
 
@@ -180,12 +195,13 @@ class _TreeParser:
         self.limits = limits
         self.nodes = 0
         self.modules = 0
-        self.read_offset = reader.multiple_bytes if version >= 9 else reader.max_2_bytes
+        self.publics = self.references = self.tail_bytes = 0
+        self.read_offset = reader.packed32 if version >= 9 else reader.packed15
 
     def parse(self) -> SigNode:
         r = self.r
         root = SigNode()
-        count = r.multiple_bytes()
+        count = r.packed32()
         if count == 0:
             if not r.at_end():
                 root.modules = self.read_leaf()
@@ -204,7 +220,7 @@ class _TreeParser:
             depth = frame[2] + len(child.pattern)
             if depth > self.limits.max_depth:
                 raise ParseError(f"tree deeper than {self.limits.max_depth} pattern bytes", offset=r.pos)
-            count = r.multiple_bytes()
+            count = r.packed32()
             if count == 0:
                 child.modules = self.read_leaf()
             else:
@@ -228,12 +244,12 @@ class _TreeParser:
         if length == 0 or length > MAX_NODE_LENGTH:
             raise ParseError(f"invalid node length {length}", offset=start)
         if length < 0x10:
-            variant = r.max_2_bytes()
+            variant = r.packed15()
         elif length <= 0x20:
-            variant = r.multiple_bytes()
+            variant = r.packed32()
         else:
-            high = r.multiple_bytes()
-            variant = (high << 32) | r.multiple_bytes()
+            high = r.packed32()
+            variant = (high << 32) | r.packed32()
         pattern = bytearray(length)
         mask = bytearray(length)
         bit = 1 << (length - 1)
@@ -253,15 +269,15 @@ class _TreeParser:
             while True:
                 length = self.read_offset()
                 publics, flags = self.read_publics()
-                tails = self.read_tail_bytes() if flags & ParseFlag.READ_TAIL_BYTES else []
-                refs = self.read_references() if flags & ParseFlag.READ_REFERENCED_FUNCTIONS else []
+                tails = self.read_tail_bytes() if flags & ModuleFlag.HAS_TAIL_BYTES else []
+                refs = self.read_references() if flags & ModuleFlag.HAS_REFERENCES else []
                 modules.append(SigModule(crc_len, crc16, length, publics, tails, refs))
                 self.modules += 1
                 if self.modules > self.limits.max_modules:
                     raise ParseError(f"more than {self.limits.max_modules} modules", offset=r.pos)
-                if not flags & ParseFlag.MORE_MODULES_WITH_SAME_CRC:
+                if not flags & ModuleFlag.MORE_SAME_CRC:
                     break
-            if not flags & ParseFlag.MORE_MODULES:
+            if not flags & ModuleFlag.MORE_CRC_GROUPS:
                 return modules
 
     def read_publics(self) -> Tuple[List[SigPublic], int]:
@@ -279,26 +295,35 @@ class _TreeParser:
             raw = r.name_run(self.limits.max_name_length)
             flags = r.u8()
             publics.append(SigPublic(offset, decode_name(raw), function_flags))
+            self.publics += 1
+            if self.publics > self.limits.max_publics_total:
+                raise ParseError(f"more than {self.limits.max_publics_total} public names in the file", offset=r.pos)
             if len(publics) > self.limits.max_publics_per_module:
                 raise ParseError(f"more than {self.limits.max_publics_per_module} names in one module", offset=r.pos)
-            if not flags & ParseFlag.MORE_PUBLIC_NAMES:
+            if not flags & ModuleFlag.MORE_NAMES:
                 return publics, flags
 
     def read_tail_bytes(self) -> List[TailByte]:
         r = self.r
         count = r.u8() if self.version >= 8 else 1
+        self.tail_bytes += count
+        if self.tail_bytes > self.limits.max_tail_bytes_total:
+            raise ParseError(f"more than {self.limits.max_tail_bytes_total} tail bytes in the file", offset=r.pos)
         return [TailByte(self.read_offset(), r.u8()) for _ in range(count)]
 
     def read_references(self) -> List[SigReference]:
         r = self.r
         count = r.u8() if self.version >= 8 else 1
+        self.references += count
+        if self.references > self.limits.max_references_total:
+            raise ParseError(f"more than {self.limits.max_references_total} references in the file", offset=r.pos)
         refs: List[SigReference] = []
         for _ in range(count):
             offset = self.read_offset()
             start = r.pos
             name_length = r.u8()
             if name_length == 0:
-                name_length = r.multiple_bytes()
+                name_length = r.packed32()
             if name_length == 0 or name_length > self.limits.max_name_length + 1:
                 raise ParseError(f"invalid referenced-name length {name_length}", offset=start)
             raw = r.read(name_length)

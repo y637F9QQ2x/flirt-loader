@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ast
 import os
+import re
 import sys
 
 import pytest
@@ -19,7 +20,15 @@ FORBIDDEN_MODULES = {
     "requests", "ctypes", "pickle", "marshal", "shelve", "multiprocessing", "webbrowser", "asyncio",
 }
 FORBIDDEN_CALLS = {"eval", "exec", "compile", "__import__", "breakpoint", "input"}
-FORBIDDEN_OS_CALLS = {"system", "popen", "execv", "execve", "execl", "spawnl", "spawnv", "startfile", "fork"}
+FORBIDDEN_OS_NAMES = {"system", "popen", "startfile", "fork", "forkpty", "posix_spawn", "posix_spawnp", "remove", "unlink"}
+# file access the pure core must not do (it gets bytes and returns data)
+CORE_FILE_CALLS = {"open", "fdopen", "fstat", "stat", "lstat", "listdir", "scandir", "walk"}
+CORE_PATH_METHODS = {"read_bytes", "read_text", "write_bytes", "write_text"}
+
+
+def _forbidden_os(name):
+    """os.system/popen/spawn*/exec*/startfile/fork/remove/unlink and relatives."""
+    return name in FORBIDDEN_OS_NAMES or name.startswith(("spawn", "exec"))
 
 
 def _python_files(base):
@@ -114,18 +123,43 @@ def test_package_imports_are_relative(path):
 @pytest.mark.parametrize("path", PACKAGE_FILES + [os.path.join(ROOT, "__init__.py")], ids=os.path.basename)
 def test_no_dynamic_code_execution_network_or_processes(path):
     tree = _parse(path)
-    for _, module, level in _imports(tree):
+    for node, module, level in _imports(tree):
         if not level:
             assert module.split(".")[0] not in FORBIDDEN_MODULES, (path, module)
+        if isinstance(node, ast.ImportFrom) and not level and module == "os":
+            assert not any(_forbidden_os(alias.name) for alias in node.names), (path, node.lineno)
     for node in ast.walk(tree):
         if isinstance(node, ast.Call):
             if isinstance(node.func, ast.Name):
                 assert node.func.id not in FORBIDDEN_CALLS, (path, node.lineno)
             if isinstance(node.func, ast.Attribute) and isinstance(node.func.value, ast.Name):
                 if node.func.value.id == "os":
-                    assert node.func.attr not in FORBIDDEN_OS_CALLS, (path, node.lineno)
+                    assert not _forbidden_os(node.func.attr), (path, node.lineno)
                 if node.func.value.id == "importlib":
                     assert node.func.attr != "import_module", (path, node.lineno)
+
+
+def test_forbidden_os_names():
+    for name in ("system", "popen", "spawnl", "spawnve", "posix_spawn", "execv", "execlpe", "startfile", "fork",
+                 "forkpty", "remove", "unlink"):
+        assert _forbidden_os(name), name
+    for name in ("path", "fstat", "listdir", "getcwd", "environ", "stat"):
+        assert not _forbidden_os(name), name
+
+
+@pytest.mark.parametrize("path", CORE_FILES, ids=os.path.basename)
+def test_core_does_no_file_io(path):
+    """The core gets bytes and returns data: no open(), io.open, os.fstat/listdir/... or pathlib reads/writes."""
+    for node in ast.walk(_parse(path)):
+        if not isinstance(node, ast.Call):
+            continue
+        func = node.func
+        if isinstance(func, ast.Name):
+            assert func.id != "open", (path, node.lineno)
+        elif isinstance(func, ast.Attribute):
+            assert func.attr not in CORE_PATH_METHODS, (path, node.lineno)
+            if isinstance(func.value, ast.Name) and func.value.id in ("os", "io"):
+                assert func.attr not in CORE_FILE_CALLS, (path, node.lineno)
 
 
 @pytest.mark.parametrize("path", CORE_FILES, ids=os.path.basename)
@@ -186,12 +220,111 @@ def test_text_files_are_utf8_without_bom_or_crlf():
                 raw.decode("utf-8")
 
 
+def _readme():
+    with open(os.path.join(ROOT, "README.md"), encoding="utf-8") as handle:
+        return handle.read()
+
+
+def _section(readme, heading):
+    """The text of the ``## heading`` section (up to the next ``## ``)."""
+    marker = f"\n## {heading}\n"
+    assert marker in readme, heading
+    return readme.split(marker, 1)[1].split("\n## ", 1)[0]
+
+
 def test_readme_documents_commands_and_settings():
     from flirt_loader import plugin
 
-    with open(os.path.join(ROOT, "README.md"), encoding="utf-8") as handle:
-        readme = handle.read()
+    readme = _readme()
     for _, name, _, _, _ in plugin.COMMANDS:
         assert name.split("\\")[-1] in readme, name
+    settings = _section(readme, "Settings")
     for key, properties in plugin.SETTINGS:
         assert f"`{key}`" in readme, key
+        assert f"| {properties['title']} |" in settings, key
+    assert "`BN_INSTALL_DIR`" in _section(readme, "Development")
+
+
+#: Wording that would claim priority or superiority over the credited tools.
+SUPERIORITY_CLAIM = re.compile(
+    r"\b(the )?(first|only) (tool|plugin|extension|implementation|one)\b|\bfirst[- ]ever\b|"
+    r"\b(best|better|faster|superior|unlike)\b",
+    re.IGNORECASE,
+)
+
+
+def _flat(text):
+    """``text`` with every run of white space (line breaks included) collapsed to one space."""
+    return " ".join(text.split())
+
+
+def test_readme_credits_prior_art():
+    prior_art = _flat(_section(_readme(), "Prior art"))
+    for credited in ("NAMPA", "radare2", "rizin", "idb2pat", "Hex-Rays", "IDA SDK", "sigkit", "WARP",
+                     "No code from these projects is used", "this implementation follows the public documentation"):
+        assert credited in prior_art, credited
+    # every credited project is named with its license
+    for license_name in ("LGPL-3.0", "Apache-2.0", "MIT", "proprietary"):
+        assert license_name in prior_art, license_name
+    assert "not affiliated with or endorsed by" in prior_art
+    assert "thank" in prior_art.lower()
+    assert SUPERIORITY_CLAIM.search(prior_art) is None, SUPERIORITY_CLAIM.search(prior_art)
+
+
+def test_readme_states_the_unsupported_sig_version():
+    limitations = _flat(_section(_readme(), "Limitations"))
+    assert "version 11" in limitations and "not supported" in limitations
+
+
+def test_readme_license_section_carries_the_third_party_notices():
+    readme = _readme()
+    license_section = _flat(_section(readme, "License"))
+    assert "Copyright (c) 2025 Hex-Rays SA" in license_section and "flirt_loader/core/arch.py" in license_section
+    assert "Vector 35" in license_section and "tests/fixtures/PROVENANCE.md" in license_section
+    assert readme.endswith("\nMIT, see [LICENSE](LICENSE).\n")
+    assert "Kazuma Matsumoto" not in readme  # formal metadata only (LICENSE, plugin.json), no byline
+
+
+def test_third_party_notices_and_fixture_provenance_exist():
+    with open(os.path.join(CORE, "arch.py"), encoding="utf-8") as handle:
+        arch = handle.read()
+    assert "Copyright (c) 2025  Hex-Rays SA" in arch and "Permission is hereby granted" in arch
+    with open(os.path.join(TESTS, "fixtures", "PROVENANCE.md"), encoding="utf-8") as handle:
+        provenance = handle.read()
+    for name in os.listdir(os.path.join(TESTS, "fixtures")):
+        if name != "PROVENANCE.md":
+            assert f"## {name}" in provenance, name
+            assert os.path.getsize(os.path.join(TESTS, "fixtures", name)) <= 64 * 1024, name
+            assert f"Size: {os.path.getsize(os.path.join(TESTS, 'fixtures', name))} bytes" in provenance, name
+
+
+def test_code_shares_no_identifiers_with_the_credited_lgpl_implementations():
+    """The radare2/NAMPA function and flag names are not used: this code is an independent implementation."""
+    for path in PACKAGE_FILES + TEST_FILES:
+        if os.path.abspath(path) == os.path.abspath(__file__):
+            continue  # the names listed below
+        with open(path, encoding="utf-8") as handle:
+            text = handle.read()
+        for name in ("max_2_bytes", "multiple_bytes", "ParseFlag", "FunctionFlag", "old_n_functions",
+                     "ctypes_crc16", "IDASIG", "MORE_PUBLIC_NAMES", "READ_REFERENCED_FUNCTIONS",
+                     "MORE_MODULES_WITH_SAME_CRC", "UNRESOLVED_COLLISION"):
+            assert name not in text, (path, name)
+
+
+def test_readme_has_no_ai_wording_or_personal_paths():
+    readme = _readme()
+    for word in ("Claude", "Anthropic", "ChatGPT", "generated by"):
+        assert word.lower() not in readme.lower(), word
+    assert re.search(r"[A-Za-z]:[\\/]Users|[A-Za-z]:[\\/]Tools|/home/", readme) is None
+
+
+def test_no_shipped_file_contains_a_personal_path():
+    pattern = re.compile(r"[A-Za-z]:[\\/](Users|Tools)[\\/]|/home/[a-z]|/Users/[A-Za-z]")
+    for directory, subdirectories, files in os.walk(ROOT):
+        subdirectories[:] = [name for name in subdirectories if name not in ("__pycache__", ".pytest_cache", ".git")]
+        for name in files:
+            if name.endswith((".py", ".md", ".json", ".toml", ".pat", ".yml")) or name in ("LICENSE", ".gitignore"):
+                if os.path.abspath(os.path.join(directory, name)) == os.path.abspath(__file__):
+                    continue  # this test's own patterns
+                with open(os.path.join(directory, name), encoding="utf-8") as handle:
+                    assert pattern.search(handle.read()) is None, name

@@ -2,9 +2,10 @@
 
 Check values come from the RevEng "Catalogue of parametrised CRC algorithms"
 (CRC of the ASCII string "123456789").  The FLIRT CRC is CRC-16/X-25 (=
-CRC-16/IBM-SDLC) with its two bytes swapped, as implemented by radare2,
-nampa and idb2pat; the oracle in ``_flirt_helpers`` derives it from
-``binascii.crc_hqx`` independently of the code under test.
+CRC-16/IBM-SDLC) with its two bytes swapped (the value the open-source FLIRT
+tools credited in the README compute as well); the oracle in
+``_flirt_helpers`` derives it from ``binascii.crc_hqx`` independently of the
+code under test.
 """
 
 from __future__ import annotations

@@ -2,19 +2,21 @@
 
 Every read checks the remaining length first and raises
 :class:`~.errors.ParseError` (with the offset) instead of ``IndexError`` or
-``struct.error``.  Besides fixed-width integers it decodes the two variable
-length integer encodings used by IDA FLIRT ``.sig`` files (as documented by
-radare2's ``libr/anal/flirt.c``):
+``struct.error``.  Besides fixed-width integers it decodes the two
+prefix-coded unsigned integers of FLIRT ``.sig`` trees, in which the leading
+one bits of the first byte tell how many bytes follow (big-endian):
 
-``max_2_bytes``
-    one byte ``0xxxxxxx`` (0..0x7F) or two bytes ``1xxxxxxx yyyyyyyy`` that
-    form a 15-bit big-endian value (0..0x7FFF).
+``packed15`` (one or two bytes, 0..0x7FFF)
+    ``0xxxxxxx``                  -> the 7 bits ``x``
+    ``1xxxxxxx b``                -> the 15 bits ``x b``
 
-``multiple_bytes``
-    ``0xxxxxxx``                  -> 7-bit value
-    ``10xxxxxx b``                -> 14-bit value ``(x << 8) | b``
-    ``110xxxxx b c d``            -> 29-bit value ``(x << 24) | (b << 16) | (c << 8) | d``
-    ``111xxxxx b c d e``          -> 32-bit big-endian value ``b c d e`` (x ignored)
+``packed32`` (one, two, four or five bytes, 0..0xFFFFFFFF)
+    ``0xxxxxxx``                  -> the 7 bits ``x``
+    ``10xxxxxx b``                -> the 14 bits ``x b``
+    ``110xxxxx b c d``            -> the 29 bits ``x b c d``
+    ``111xxxxx b c d e``          -> the 32 bits ``b c d e`` (``x`` carries no value)
+
+Non-canonical (longer than necessary) forms are accepted.
 """
 
 from __future__ import annotations
@@ -113,23 +115,22 @@ class ByteReader:
     def u32be(self) -> int:
         return self._uint(4, "big")
 
-    # -- FLIRT variable length integers -------------------------------------
+    # -- prefix-coded integers of .sig trees (see the module docstring) ------
 
-    def max_2_bytes(self) -> int:
+    def packed15(self) -> int:
         first = self.u8()
-        if first & 0x80:
-            return ((first & 0x7F) << 8) | self.u8()
-        return first
-
-    def multiple_bytes(self) -> int:
-        first = self.u8()
-        if first & 0x80 == 0:
+        if first < 0x80:
             return first
-        if first & 0xC0 == 0x80:
-            return ((first & 0x7F) << 8) | self.u8()
-        if first & 0xE0 == 0xC0:
-            high = (first & 0x3F) << 24
-            return high | (self.u8() << 16) | self.u16be()
+        return (first & 0x7F) << 8 | self.u8()
+
+    def packed32(self) -> int:
+        first = self.u8()
+        if first < 0x80:
+            return first
+        if first < 0xC0:
+            return (first & 0x3F) << 8 | self.u8()
+        if first < 0xE0:
+            return (first & 0x1F) << 24 | self._uint(3, "big")
         return self.u32be()
 
     # -- names ---------------------------------------------------------------

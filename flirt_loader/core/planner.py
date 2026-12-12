@@ -27,7 +27,7 @@ import dataclasses
 from dataclasses import dataclass, field
 from typing import Callable, Dict, List, Mapping, Optional, Sequence, Set, Tuple
 
-from .matcher import MatchResult
+from .matcher import MAX_COLLISION_NAMES, MatchResult
 
 __all__ = [
     "FunctionState",
@@ -196,11 +196,12 @@ def plan_renames(
                 NearMiss(address, current, (best_result.name,), best_result.confidence, best_result.source)
             )
             continue
-        kind = _DIRECT if best_result.offset == 0 else _MODULE
-        propose(address + best_result.offset, kind, best_result.name, best_result.confidence, address,
-                best_result.source)
+        limit = max(best_result.module_length, 1)
+        if 0 <= best_result.offset < limit:  # a name outside the matched module would land in unrelated code
+            kind = _DIRECT if best_result.offset == 0 else _MODULE
+            propose(address + best_result.offset, kind, best_result.name, best_result.confidence, address,
+                    best_result.source)
         if apply_module_names:
-            limit = max(best_result.module_length, 1)
             for offset, name, _local in best_result.publics:
                 if (offset, name) == (best_result.offset, best_result.name) or not 0 < offset < limit:
                     continue
@@ -251,7 +252,8 @@ def merge_file_matches(
     function matched by several files with different names, only the files
     whose best match verified the most bytes (``evidence``) are kept; if
     those still disagree, their names form a collision (each confidence is
-    divided by the number of names, as for a collision inside one file).
+    divided by the number of names, as for a collision inside one file, and
+    at most :data:`~.matcher.MAX_COLLISION_NAMES` of the strongest are kept).
     """
     merged: Dict[int, List[MatchResult]] = {}
     by_address: Dict[int, List[Tuple[str, List[MatchResult]]]] = {}
@@ -275,9 +277,15 @@ def merge_file_matches(
                 if current is None or (result.raw_confidence, result.evidence) > (current.raw_confidence, current.evidence):
                     best[key] = result
         distinct = len(best)
+        # at most MAX_COLLISION_NAMES names, the strongest first; the confidence still divides by all of them
+        kept = sorted(
+            best.items(),
+            key=lambda entry: (-entry[1].raw_confidence, -entry[1].evidence, entry[0], entry[1].source),
+        )[:MAX_COLLISION_NAMES]
+        kept_keys = sorted(key for key, _ in kept)
         combined: List[MatchResult] = []
-        for (name, offset), result in best.items():
-            alternatives = tuple(sorted(other for other, other_offset in best if (other, other_offset) != (name, offset)))
+        for (name, offset), result in kept:
+            alternatives = tuple(other for other, other_offset in kept_keys if (other, other_offset) != (name, offset))
             confidence = result.raw_confidence / distinct if distinct > 1 else result.raw_confidence
             combined.append(dataclasses.replace(
                 result, confidence=round(confidence, 6), collision=distinct > 1, alternatives=alternatives

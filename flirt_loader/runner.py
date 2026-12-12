@@ -25,11 +25,11 @@ from . import bn_adapter as adapter
 from .core.arch import ida_arch_for
 from .core.compat import check_compatibility
 from .core.errors import ParseError
-from .core.fileio import read_file_capped
 from .core.loader import SignatureSet, load_signatures
 from .core.matcher import MatchResult
 from .core.planner import Plan, PlannedRename, merge_file_matches, plan_renames
 from .core.report import FileRow
+from .fileio import read_file_capped
 
 __all__ = [
     "Options",
@@ -135,10 +135,15 @@ def load_signature_file(path: str) -> SignatureSet:
     return load_signatures(read_file_capped(path), source=os.path.basename(path))
 
 
+def _by_name(name: str) -> Tuple[str, str]:
+    """Sort key: case-insensitive name, then the exact name, so the order never depends on ``os.listdir``."""
+    return name.lower(), name
+
+
 def signature_files_in(directory: str) -> List[str]:
     """``.sig`` and ``.pat`` files directly inside ``directory``, sorted by name."""
     found = []
-    for name in sorted(os.listdir(directory), key=str.lower):
+    for name in sorted(os.listdir(directory), key=_by_name):
         path = os.path.join(directory, name)
         if name.lower().endswith(SIGNATURE_EXTENSIONS) and os.path.isfile(path):
             found.append(path)
@@ -152,7 +157,7 @@ def signature_subfolders(directory: str) -> List[Tuple[str, int]]:
     ``OSError`` only when ``directory`` itself cannot be read.
     """
     found: List[Tuple[str, int]] = []
-    for name in sorted(os.listdir(directory), key=str.lower):
+    for name in sorted(os.listdir(directory), key=_by_name):
         path = os.path.join(directory, name)
         if not os.path.isdir(path):
             continue

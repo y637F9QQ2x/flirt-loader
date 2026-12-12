@@ -4,10 +4,10 @@ FLIRT modules carry a CRC-16 of the ``crc_len`` bytes that follow the 32-byte
 leading pattern.  IDA's FLAIR tools compute it as **CRC-16/X-25** (catalogued
 by RevEng as CRC-16/IBM-SDLC: polynomial 0x1021 processed LSB-first, i.e. the
 reflected polynomial 0x8408, initial value 0xFFFF, final XOR 0xFFFF) and then
-**swap the two bytes of the result**; the CRC of zero bytes is 0.  This is the
-algorithm of radare2 (``libr/anal/flirt.c``), nampa and FireEye's ``idb2pat``
-(whose ``.pat`` output IDA's ``sigmake`` accepts), so it is the one that
-matches signatures produced by IDA.
+**swap the two bytes of the result**; the CRC of zero bytes is 0.  The other
+open-source FLIRT tools credited in the README (radare2, nampa, idb2pat)
+compute the same value.  This module is written from the published CRC
+parameters (Greg Cook's catalogue, cited below), not from any of their code.
 
 Note: the FLIRT CRC is neither CRC-16/IBM-3740 (poly 0x1021, MSB-first, init
 0xFFFF) nor CRC-16/CMS (poly 0x8005, MSB-first, init 0xFFFF); neither of those

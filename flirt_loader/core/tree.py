@@ -4,14 +4,14 @@ from __future__ import annotations
 
 from typing import Dict, Iterable, List, Optional, Sequence, Tuple
 
-from .constants import MAX_NODE_LENGTH, PATTERN_LENGTH, FunctionFlag
+from .constants import MAX_NODE_LENGTH, PATTERN_LENGTH, NameFlag
 from .pat_parser import PatternEntry
 from .patterns import normalize_pattern
 from .sig_model import SigModule, SigNode, SigPublic, SigReference, TailByte
 
 __all__ = ["build_tree", "module_from_pattern", "DEFAULT_NODE_LENGTH"]
 
-#: Longest node the builder emits; 32 keeps every mask in one ``multiple_bytes`` field.
+#: Longest node the builder emits; 32 keeps every mask in one ``packed32`` field.
 DEFAULT_NODE_LENGTH = PATTERN_LENGTH
 
 _WILD = 256  # symbol of a wildcard position in a pattern key
@@ -22,10 +22,10 @@ def module_from_pattern(entry: PatternEntry, *, tail_limit: Optional[int] = None
 
     Every fixed tail byte becomes a :class:`TailByte` (the first ``tail_limit``
     of them when a limit is given); public names are ordered by offset and
-    local names get :attr:`FunctionFlag.LOCAL`.
+    local names get :attr:`NameFlag.LOCAL`.
     """
     publics = [
-        SigPublic(public.offset, public.name, int(FunctionFlag.LOCAL) if public.local else 0)
+        SigPublic(public.offset, public.name, int(NameFlag.LOCAL) if public.local else 0)
         for public in sorted(entry.publics, key=lambda item: item.offset)
     ]
     tails = [TailByte(index, value) for index, (value, mask) in enumerate(zip(entry.tail, entry.tail_mask)) if mask]

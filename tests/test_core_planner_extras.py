@@ -5,6 +5,7 @@ from __future__ import annotations
 import dataclasses
 
 from test_core_planner import result, state, states
+from flirt_loader.core.matcher import MAX_COLLISION_NAMES
 from flirt_loader.core.planner import (
     CollisionNote,
     DroppedName,
@@ -147,3 +148,17 @@ def test_merge_keeps_a_collision_inside_the_winning_file():
     other = _with(result("_c"), evidence=20)
     merged = merge_file_matches([("lib.sig", {0x10: inside}), ("other.sig", {0x10: [other]})])
     assert sorted(r.name for r in merged[0x10]) == ["_a", "_b"] and all(r.collision for r in merged[0x10])
+
+
+def test_merging_many_colliding_names_is_bounded():
+    """3 files with 64 equally strong names each: 64 names are kept, the confidence divides by all 192."""
+    per_file = []
+    for prefix in ("a", "b", "c"):
+        found = [_with(result(f"_{prefix}{index:02d}", 0.75, raw=0.75), evidence=24) for index in range(64)]
+        per_file.append((f"{prefix}.sig", {0x10: found}))
+    merged = merge_file_matches(per_file)[0x10]
+    assert len(merged) == MAX_COLLISION_NAMES == 64
+    assert [r.name for r in merged] == [f"_a{index:02d}" for index in range(64)]
+    assert all(r.collision and len(r.alternatives) == 63 for r in merged)
+    assert all(r.confidence == round(0.75 / 192, 6) for r in merged)
+    assert merged[0].alternatives == tuple(f"_a{index:02d}" for index in range(1, 64))

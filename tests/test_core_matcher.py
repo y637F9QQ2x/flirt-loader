@@ -6,9 +6,12 @@ import pytest
 
 from _flirt_helpers import KNOWN_FUNCTIONS, known_pat_text, make_pat_line, naive_match, random_function
 from test_core_sig_parser import A1_PATTERN, KAT_V10
+from flirt_loader.core import matcher as matcher_module
 from flirt_loader.core.matcher import (
     COLLISION_FLAG_FACTOR,
     FULL_EVIDENCE,
+    MAX_COLLISION_NAMES,
+    MAX_DOMINANCE_KEYS,
     PAT_TAIL_WINDOW,
     REFERENCE_WEIGHT,
     Matcher,
@@ -259,6 +262,63 @@ def test_results_are_sorted_and_deterministic():
     assert first == Matcher(list(reversed(entries))).match(COPY)
     assert [result.name for result in first] == [f"_f{index:02d}" for index in range(30)]
     assert all(result.confidence == round(1 / 30, 6) and len(result.alternatives) == 29 for result in first)
+
+
+def _one_byte_line(name, length="0001", tail=""):
+    """A module whose only fixed byte is the leading 0x55 (evidence 1), optionally with a tail."""
+    return "55" + ".." * 31 + f" 00 0000 {length} :0000 {name}" + (f" {tail}" if tail else "")
+
+
+def _counting_dominance(monkeypatch):
+    calls = [0]
+    real = matcher_module._dominated_key
+
+    def counting(low, high):
+        calls[0] += 1
+        return real(low, high)
+
+    monkeypatch.setattr(matcher_module, "_dominated_key", counting)
+    return calls
+
+
+def test_many_colliding_names_are_bounded(monkeypatch):
+    """Thousands of identical modules with distinct names: bounded work, at most MAX_COLLISION_NAMES results."""
+    count = 5000
+    entries = parse_pat("\n".join(_one_byte_line(f"_c{index:05d}") for index in range(count)))
+    calls = _counting_dominance(monkeypatch)
+    results = Matcher(entries).match(b"\x55" + bytes(63))
+    assert len(results) == MAX_COLLISION_NAMES
+    assert [result.name for result in results] == [f"_c{index:05d}" for index in range(MAX_COLLISION_NAMES)]
+    assert all(result.collision and len(result.alternatives) == MAX_COLLISION_NAMES - 1 for result in results)
+    # the confidence is divided by every colliding name, not only by the names returned
+    assert results[0].confidence == round((1 / 32) / count, 6)
+    assert results[0].raw_confidence == round(1 / 32, 6)
+    assert calls[0] <= MAX_DOMINANCE_KEYS ** 2
+
+
+def test_a_stronger_module_still_beats_many_identical_ones(monkeypatch):
+    """Two names of 2000 identical modules each; one more module of the second name also matched a tail byte."""
+    lines = [_one_byte_line("_first") for _ in range(2000)] + [_one_byte_line("_second") for _ in range(2000)]
+    lines.append(_one_byte_line("_second", length="0021", tail="00"))
+    entries = parse_pat("\n".join(lines))
+    calls = _counting_dominance(monkeypatch)
+    (result,) = Matcher(entries).match(b"\x55" + bytes(63))
+    assert (result.name, result.collision, result.evidence) == ("_second", False, 2)
+    assert calls[0] <= MAX_DOMINANCE_KEYS ** 2
+    # without the stronger module both names collide
+    (first, second) = Matcher(entries[:-1]).match(b"\x55" + bytes(63))
+    assert (first.name, second.name) == ("_first", "_second") and first.collision and second.collision
+
+
+def test_too_many_distinct_evidences_skip_the_subset_rule(monkeypatch):
+    """Past MAX_DOMINANCE_KEYS distinct evidences only the extent rules apply; every name is still a candidate."""
+    monkeypatch.setattr(matcher_module, "MAX_DOMINANCE_KEYS", 1)
+    entries = parse_pat("\n".join([_one_byte_line("_weak"), _one_byte_line("_strong", length="0021", tail="00")]))
+    calls = _counting_dominance(monkeypatch)
+    names = [result.name for result in Matcher(entries).match(b"\x55" + bytes(63))]
+    assert names == ["_strong", "_weak"] and calls[0] == 0
+    monkeypatch.setattr(matcher_module, "MAX_DOMINANCE_KEYS", 2)
+    assert [result.name for result in Matcher(entries).match(b"\x55" + bytes(63))] == ["_strong"]
 
 
 # ---------------------------------------------------------------------------

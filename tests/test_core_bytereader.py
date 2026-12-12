@@ -5,7 +5,7 @@ import random
 import pytest
 
 from flirt_loader.core.bytereader import ByteReader
-from flirt_loader.core.bytewriter import ByteWriter, encode_max_2_bytes, encode_multiple_bytes
+from flirt_loader.core.bytewriter import ByteWriter, encode_packed15, encode_packed32
 from flirt_loader.core.errors import EncodeError, ParseError
 
 
@@ -59,7 +59,7 @@ def test_accepts_bytes_like_and_copies():
     assert reader.u8() == 5
 
 
-# Known answers derived from radare2's read_max_2_bytes / read_multiple_bytes.
+# Known answers worked out by hand from the encodings described in flirt_loader/core/bytereader.py.
 MAX2 = [
     ("00", 0x00),
     ("7f", 0x7F),
@@ -82,29 +82,29 @@ MULTI = [
 
 
 @pytest.mark.parametrize("hex_text, value", MAX2)
-def test_max_2_bytes_known_answers(hex_text, value):
+def test_packed15_known_answers(hex_text, value):
     reader = ByteReader(bytes.fromhex(hex_text))
-    assert reader.max_2_bytes() == value
+    assert reader.packed15() == value
     assert reader.at_end()
 
 
 @pytest.mark.parametrize("hex_text, value", MULTI)
-def test_multiple_bytes_known_answers(hex_text, value):
+def test_packed32_known_answers(hex_text, value):
     reader = ByteReader(bytes.fromhex(hex_text))
-    assert reader.multiple_bytes() == value
+    assert reader.packed32() == value
     assert reader.at_end()
 
 
 @pytest.mark.parametrize("hex_text", ["", "80", "c0", "c00000", "ff", "ff000000"])
-def test_multiple_bytes_truncated(hex_text):
+def test_packed32_truncated(hex_text):
     with pytest.raises(ParseError):
-        ByteReader(bytes.fromhex(hex_text)).multiple_bytes()
+        ByteReader(bytes.fromhex(hex_text)).packed32()
 
 
 @pytest.mark.parametrize("hex_text", ["", "80", "ff"])
-def test_max_2_bytes_truncated(hex_text):
+def test_packed15_truncated(hex_text):
     with pytest.raises(ParseError):
-        ByteReader(bytes.fromhex(hex_text)).max_2_bytes()
+        ByteReader(bytes.fromhex(hex_text)).packed15()
 
 
 @pytest.mark.parametrize(
@@ -112,25 +112,25 @@ def test_max_2_bytes_truncated(hex_text):
     [(0, "00"), (0x7F, "7f"), (0x80, "8080"), (0x3FFF, "bfff"), (0x4000, "c0004000"),
      (0x1FFFFFFF, "dfffffff"), (0x20000000, "ff20000000"), (0xFFFFFFFF, "ffffffffff")],
 )
-def test_multiple_bytes_canonical_encoding(value, encoded):
-    assert encode_multiple_bytes(value).hex() == encoded
+def test_packed32_canonical_encoding(value, encoded):
+    assert encode_packed32(value).hex() == encoded
 
 
 @pytest.mark.parametrize("value, encoded", [(0, "00"), (0x7F, "7f"), (0x80, "8080"), (0x7FFF, "ffff")])
-def test_max_2_bytes_canonical_encoding(value, encoded):
-    assert encode_max_2_bytes(value).hex() == encoded
+def test_packed15_canonical_encoding(value, encoded):
+    assert encode_packed15(value).hex() == encoded
 
 
 @pytest.mark.parametrize("value", [-1, 0x8000, 1 << 40, True, 1.5])
-def test_max_2_bytes_range(value):
+def test_packed15_range(value):
     with pytest.raises(EncodeError):
-        encode_max_2_bytes(value)
+        encode_packed15(value)
 
 
 @pytest.mark.parametrize("value", [-1, 1 << 32, False, "1"])
-def test_multiple_bytes_range(value):
+def test_packed32_range(value):
     with pytest.raises(EncodeError):
-        encode_multiple_bytes(value)
+        encode_packed32(value)
 
 
 def test_writer_fixed_width_and_ranges():
@@ -139,8 +139,8 @@ def test_writer_fixed_width_and_ranges():
     writer.u16le(0x0302)
     writer.u16be(0x0405)
     writer.u32le(0x09080706)
-    writer.max_2_bytes(0x100)
-    writer.multiple_bytes(0x4000)
+    writer.packed15(0x100)
+    writer.packed32(0x4000)
     writer.raw(b"zz")
     assert writer.getvalue().hex() == "01 0203 0405 06070809 8100 c0004000 7a7a".replace(" ", "")
     assert len(writer) == 17
@@ -169,10 +169,10 @@ def test_varint_round_trip_random():
     for _ in range(2000):
         multi = rng.choice([rng.randrange(0x80), rng.randrange(0x4000), rng.randrange(1 << 29), rng.randrange(1 << 32)])
         short = rng.randrange(0x8000)
-        data = encode_multiple_bytes(multi) + encode_max_2_bytes(short)
+        data = encode_packed32(multi) + encode_packed15(short)
         reader = ByteReader(data)
-        assert reader.multiple_bytes() == multi
-        assert reader.max_2_bytes() == short
+        assert reader.packed32() == multi
+        assert reader.packed15() == short
         assert reader.at_end()
 
 
@@ -182,6 +182,6 @@ def test_fuzz_reader_only_raises_parse_error():
         reader = ByteReader(bytes(rng.randrange(256) for _ in range(rng.randrange(0, 12))))
         try:
             while True:
-                getattr(reader, rng.choice(["u8", "u16le", "u16be", "u32le", "u32be", "max_2_bytes", "multiple_bytes"]))()
+                getattr(reader, rng.choice(["u8", "u16le", "u16be", "u32le", "u32be", "packed15", "packed32"]))()
         except ParseError:
             pass

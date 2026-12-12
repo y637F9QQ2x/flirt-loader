@@ -82,8 +82,8 @@ def test_near_misses_kept_and_dropped_tables():
     assert "| [0x30](binaryninja://?expr=0x30) | \\_orphan | [0x10](binaryninja://?expr=0x10) |" in text
     assert "- module names without a function (not applied): 1" in text
     assert "## Why nothing was applied" in text
-    assert "below the 50% minimum confidence" in text and "`flirtloader.renameNamedFunctions`" in text
-    assert "flirtloader.createFunctions" in text
+    assert "below the 50% minimum confidence" in text and "`flirt_loader.renameNamedFunctions`" in text
+    assert "flirt_loader.createFunctions" in text
 
 
 def test_files_table_and_file_column():
@@ -114,10 +114,10 @@ def test_nothing_applied_hints():
     hints = nothing_applied_hints(plan, scanned=5, min_confidence=0.7)
     assert len(hints) == 5
     assert hints[0].startswith("1 match(es) scored below the 70% minimum confidence")
-    assert "flirtloader.renameNamedFunctions" in hints[1]
+    assert "flirt_loader.renameNamedFunctions" in hints[1]
     assert "Collisions and conflicts" in hints[2]
     assert hints[3] == "1 function(s) already carry the name from the signatures."
-    assert "flirtloader.createFunctions" in hints[4]
+    assert "flirt_loader.createFunctions" in hints[4]
     assert "below the minimum" in nothing_applied_hints(Plan(matched=1, below_threshold=1), scanned=1)[0]
 
 
@@ -134,7 +134,7 @@ def test_info_report_for_pat_lists_names():
 
 def test_info_report_header_count_and_startup(monkeypatch):
     sig = sig_from_patterns(parse_pat(known_pat_text()))
-    sig.header.n_functions = 9
+    sig.header.module_count = 9
     sig.header.features |= 0x01
     text = info_report(load_signatures(write_sig(sig), source="s.sig"))
     assert "| Modules announced by the header | 9 (the file contains 3) |" in text
@@ -236,26 +236,26 @@ def test_dropped_hint_when_functions_could_be_created():
     hint = _dropped_hint(plan, create_functions=True)
     assert hint.startswith("1 module name(s) were not applied")
     assert "not executable code" in hint and "import or external symbol" in hint
-    assert "flirtloader.createFunctions" not in hint and "enable" not in hint
+    assert "flirt_loader.createFunctions" not in hint and "enable" not in hint
     text = apply_report("x", plan, [], scanned=3, create_functions=True)
     section = text.split("## Module names without a function")[1]
-    assert "not executable code" in section and "flirtloader.createFunctions" not in text
+    assert "not executable code" in section and "flirt_loader.createFunctions" not in text
 
 
 def test_dropped_hint_when_the_setting_is_off():
     plan = Plan(matched=1, dropped=DROPPED)
     for setting in (False, None):
         hint = _dropped_hint(plan, create_functions=setting)
-        assert "enable \"Create functions for module names\" (`flirtloader.createFunctions`)" in hint
+        assert "enable \"Create functions for module names\" (`flirt_loader.createFunctions`)" in hint
         assert "applyModuleNames" not in hint
 
 
 def test_dropped_hint_when_module_names_are_off():
     plan = Plan(matched=1, dropped=DROPPED, apply_module_names=False)
     hint = _dropped_hint(plan, create_functions=True)
-    assert "flirtloader.applyModuleNames" in hint and "flirtloader.createFunctions" not in hint
+    assert "flirt_loader.applyModuleNames" in hint and "flirt_loader.createFunctions" not in hint
     both = _dropped_hint(plan, create_functions=False)
-    assert "`flirtloader.createFunctions`) and \"Apply other names" in both
+    assert "`flirt_loader.createFunctions`) and \"Apply other names" in both
 
 
 def test_dropped_hint_for_the_current_function_command():

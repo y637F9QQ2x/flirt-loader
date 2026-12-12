@@ -22,6 +22,7 @@ from .core.report import (
     COMMENT_PREFIX,
     collision_comment,
     collision_tag,
+    comment_lines,
     merge_comment,
     names_source,
     rename_comment,
@@ -32,6 +33,7 @@ from .core.report import (
 __all__ = [
     "LOGGER",
     "METADATA_KEY",
+    "LEGACY_METADATA_KEY",
     "MAX_FUNCTION_READ",
     "TAG_MATCH",
     "TAG_COLLISION",
@@ -61,7 +63,11 @@ __all__ = [
 ]
 
 LOGGER = "FLIRT Loader"
-METADATA_KEY = "flirt_loader.applied"
+#: Per-view state (the undo records): a versioned summary here, the records under ``METADATA_KEY.<n>``.
+METADATA_KEY = "flirt_loader.state"
+#: Where version 1.0.0 kept the same records.  Still read; the next Apply or Remove moves them to
+#: :data:`METADATA_KEY` and deletes the old entries in the same undo step, so no undo record is lost.
+LEGACY_METADATA_KEY = "flirt_loader.applied"
 #: Bytes read first from each function start; more only when a module needs them.
 INITIAL_READ = 512
 #: Most bytes ever read from one function start.
@@ -70,6 +76,13 @@ MAX_FUNCTION_READ = 64 * 1024
 MAX_RECORDS = 2_000_000
 #: Undo records per metadata entry; larger sets are split over several keys.
 RECORDS_PER_CHUNK = 50_000
+#: "Remove applied names and comments" reports its progress (and can be cancelled) every this many records.
+REMOVE_PROGRESS_INTERVAL = 1000
+#: Warning of a run whose undo records are not stored because a newer version wrote the existing ones.
+NEWER_RECORDS_WARNING = (
+    "the undo records in this view were written by a newer FLIRT Loader; the names of this run are not recorded "
+    "for \"Remove applied names and comments\" (Edit > Undo still works)"
+)
 #: Code/data references followed per referencing instruction.
 MAX_REFERENCE_TARGETS = 16
 #: Starts of following functions passed to the matcher per function.
@@ -567,8 +580,8 @@ def _record_list(stored: Any, key: str) -> List[Any]:
     return list(value) if isinstance(value, (list, tuple)) else []
 
 
-def _chunk_key(index: int) -> str:
-    return f"{METADATA_KEY}.{index}"
+def _chunk_key(index: int, base: str = METADATA_KEY) -> str:
+    return f"{base}.{index}"
 
 
 def _query(bv: Any, key: str) -> Any:
@@ -578,68 +591,118 @@ def _query(bv: Any, key: str) -> Any:
         return None
 
 
+def _max_chunks() -> int:
+    """Most chunk entries :func:`_store_records` ever writes (read at call time: the limits can change)."""
+    return -(-MAX_RECORDS // max(1, RECORDS_PER_CHUNK))
+
+
 def _chunk_count(head: Any) -> int:
+    """Chunk entries a version 2 head announces, clamped to what this version writes (0: not chunked).
+
+    A stored count is never trusted as a loop bound: a crafted view could
+    announce billions of chunks.  Clamping (instead of rejecting) still lets
+    the real chunk keys be read and cleaned up.
+    """
     if isinstance(head, dict) and head.get("version") == 2:
         count = head.get("chunks")
         if isinstance(count, int) and not isinstance(count, bool) and count > 0:
-            return count
+            return min(count, _max_chunks())
     return 0
+
+
+def _is_newer(head: Any) -> bool:
+    """True for undo records written in a newer format than this version knows (they are left alone)."""
+    version = head.get("version") if isinstance(head, dict) else None
+    return isinstance(version, int) and not isinstance(version, bool) and version > 2
+
+
+def _heads(bv: Any) -> List[Tuple[str, Dict[str, Any]]]:
+    """``(key, summary)`` of the stored undo records: :data:`METADATA_KEY` first, then the 1.0.0 key."""
+    heads: List[Tuple[str, Dict[str, Any]]] = []
+    for key in (METADATA_KEY, LEGACY_METADATA_KEY):
+        head = _query(bv, key)
+        if isinstance(head, dict):
+            heads.append((key, head))
+    return heads
+
+
+def _records_are_newer(bv: Any) -> bool:
+    """True when a newer version wrote the view's undo records (this version then leaves them alone)."""
+    return any(_is_newer(head) for _, head in _heads(bv))
+
+
+def _address(value: Any) -> bool:
+    """True for a plain integer that can be an address (not a bool, not negative, below 2**64)."""
+    return isinstance(value, int) and not isinstance(value, bool) and 0 <= value < 1 << 64
+
+
+def _parts(bv: Any, base: str, head: Dict[str, Any]) -> List[Any]:
+    """The entries that hold the records of one summary: its chunks, or the summary itself (single entry)."""
+    chunks = _chunk_count(head)
+    return [_query(bv, _chunk_key(index, base)) for index in range(chunks)] if chunks else [head]
 
 
 def load_records(bv: Any) -> Dict[str, Any]:
     """The undo records this plugin stored in ``bv`` (empty when absent or malformed).
 
     Records are kept under :data:`METADATA_KEY` (a small summary) and
-    ``METADATA_KEY.<n>`` (chunks of records); files saved by version 1.0 kept
-    everything under :data:`METADATA_KEY` itself, which is still read.
+    ``METADATA_KEY.<n>`` (chunks of records).  Records version 1.0.0 kept
+    under :data:`LEGACY_METADATA_KEY` (same layout) are read as well, after
+    the current ones, and so is the older single-entry layout (everything in
+    the summary entry itself, written only by pre-release builds).  Records
+    whose address is not a valid address are dropped.
     """
-    head = _query(bv, METADATA_KEY)
-    if not isinstance(head, dict):
-        return _empty_records()
-    chunks = _chunk_count(head)
-    parts = [_query(bv, _chunk_key(index)) for index in range(chunks)] if chunks else [head]
     renames: List[Any] = []
     comments: List[Any] = []
     tags: List[Any] = []
-    for part in parts:
-        renames += _record_list(part, "renames")
-        comments += _record_list(part, "comments")
-        tags += _record_list(part, "tags")
+    for base, head in _heads(bv):
+        for part in _parts(bv, base, head):
+            renames += _record_list(part, "renames")
+            comments += _record_list(part, "comments")
+            tags += _record_list(part, "tags")
     return {
         "version": 2,
         "renames": [
             item for item in renames
-            if isinstance(item, dict) and isinstance(item.get("address"), int) and isinstance(item.get("name"), str)
+            if isinstance(item, dict) and _address(item.get("address")) and isinstance(item.get("name"), str)
         ],
-        "comments": [item for item in comments if isinstance(item, int) and not isinstance(item, bool)],
-        "tags": [item for item in tags if isinstance(item, int) and not isinstance(item, bool)],
+        "comments": [item for item in comments if _address(item)],
+        "tags": [item for item in tags if _address(item)],
     }
 
 
 def records_summary(bv: Any) -> Optional[Dict[str, Any]]:
     """``{"renames", "comments", "tags", "sources"}`` counts of the stored records; ``None`` when there are none.
 
-    Cheap for records written by this version (only the summary entry is read).
+    Cheap for chunked records (only the summary entries are read).  Records
+    written by a newer version count as none: this version leaves them alone.
+    Records of version 1.0.0 (:data:`LEGACY_METADATA_KEY`) are counted too.
     """
-    head = _query(bv, METADATA_KEY)
-    if not isinstance(head, dict):
+    heads = _heads(bv)
+    if not heads or any(_is_newer(head) for _, head in heads):
         return None
-    if _chunk_count(head):
-        sources = head.get("sources")
-        summary = {
-            "renames": head.get("renames") if isinstance(head.get("renames"), int) else 0,
-            "comments": head.get("comments") if isinstance(head.get("comments"), int) else 0,
-            "tags": head.get("tags") if isinstance(head.get("tags"), int) else 0,
-            "sources": dict(sources) if isinstance(sources, dict) else {},
-        }
-    else:
-        records = load_records(bv)
-        sources_count: Dict[str, int] = {}
-        for record in records["renames"]:
-            source = str(record.get("source") or "")
-            sources_count[source] = sources_count.get(source, 0) + 1
-        summary = {"renames": len(records["renames"]), "comments": len(records["comments"]),
-                   "tags": len(records["tags"]), "sources": sources_count}
+    summary: Dict[str, Any] = {"renames": 0, "comments": 0, "tags": 0, "sources": {}}
+    sources: Dict[str, int] = summary["sources"]
+    for base, head in heads:
+        if _chunk_count(head):
+            for kind in ("renames", "comments", "tags"):
+                count = head.get(kind)
+                summary[kind] += count if isinstance(count, int) else 0
+            stored = head.get("sources")
+            for name, count in (stored.items() if isinstance(stored, dict) else ()):
+                if isinstance(count, int) and not isinstance(count, bool):
+                    sources[str(name)] = sources.get(str(name), 0) + count
+            continue
+        renames: List[Any] = []
+        for part in _parts(bv, base, head):
+            renames += _record_list(part, "renames")
+            summary["comments"] += sum(1 for item in _record_list(part, "comments") if _address(item))
+            summary["tags"] += sum(1 for item in _record_list(part, "tags") if _address(item))
+        for record in renames:
+            if isinstance(record, dict) and _address(record.get("address")) and isinstance(record.get("name"), str):
+                summary["renames"] += 1
+                source = str(record.get("source") or "")
+                sources[source] = sources.get(source, 0) + 1
     if not (summary["renames"] or summary["comments"] or summary["tags"]):
         return None
     return summary
@@ -659,7 +722,7 @@ def _store_records(bv: Any, records: Dict[str, Any]) -> List[str]:
     tags = sorted(set(records.get("tags", [])))[-MAX_RECORDS:]
     previous = _chunk_count(_query(bv, METADATA_KEY))
     if not (renames or comments or tags):
-        _remove_records(bv, previous)
+        _remove_records(bv)
         return warnings
     size = max(1, RECORDS_PER_CHUNK)
     chunks = max(1, -(-max(len(renames), len(comments), len(tags)) // size))
@@ -678,6 +741,8 @@ def _store_records(bv: Any, records: Dict[str, Any]) -> List[str]:
         "version": 2, "chunks": chunks, "renames": len(renames), "comments": len(comments), "tags": len(tags),
         "sources": sources,
     })
+    # the caller loaded the 1.0.0 records into ``records``: they are stored above now, so the old entries go
+    _remove_base(bv, LEGACY_METADATA_KEY)
     records["renames"], records["comments"], records["tags"] = renames, comments, tags
     return warnings
 
@@ -689,10 +754,22 @@ def _remove_key(bv: Any, key: str) -> None:
         log("debug", f"could not remove the undo records ({key}): {exc}")
 
 
-def _remove_records(bv: Any, chunks: int) -> None:
-    for index in range(chunks):
+def _remove_base(bv: Any, base: str) -> None:
+    """Delete the summary entry ``base`` and its chunks (nothing when it is absent)."""
+    head = _query(bv, base)
+    if head is None:
+        return
+    for index in range(_chunk_count(head)):
+        _remove_key(bv, _chunk_key(index, base))
+    _remove_key(bv, base)
+
+
+def _remove_records(bv: Any) -> None:
+    """Delete every undo record entry, the current ones and those of version 1.0.0."""
+    for index in range(_chunk_count(_query(bv, METADATA_KEY))):
         _remove_key(bv, _chunk_key(index))
     _remove_key(bv, METADATA_KEY)
+    _remove_base(bv, LEGACY_METADATA_KEY)
 
 
 def _set_comment(func: Any, line: str) -> None:
@@ -713,9 +790,12 @@ def apply_plan(
 
     Every name becomes a user ``LibraryFunctionSymbol``; mangled C++ names are
     demangled (``demangle``) and keep the mangled form as raw name.  Planned
-    renames with ``create_function`` create the function first.
+    renames with ``create_function`` create the function first.  When the
+    view holds undo records of a newer version, they are left untouched and
+    this run's names are not recorded (with a warning).
     """
     outcome = ApplyOutcome()
+    newer = _records_are_newer(bv)
     records = load_records(bv)
     with bv.undoable_transaction():
         for rename in plan.renames:
@@ -775,7 +855,10 @@ def apply_plan(
                         outcome.tagged += 1
                 except Exception as exc:
                     outcome.failures.append(f"0x{note.address:x} (comment): {exc}")
-        outcome.warnings += _store_records(bv, records)
+        if newer:
+            outcome.warnings.append(NEWER_RECORDS_WARNING)
+        else:
+            outcome.warnings += _store_records(bv, records)
     return outcome
 
 
@@ -801,19 +884,37 @@ def _symbol_names(symbol: Any) -> Set[str]:
     return names
 
 
-def remove_applied_detailed(bv: Any, source: Optional[str] = None) -> RemoveOutcome:
+def remove_applied_detailed(
+    bv: Any, source: Optional[str] = None, *, progress: Optional[Callable[[int, int], None]] = None
+) -> RemoveOutcome:
     """Undo the names, comments, tags and functions this plugin applied (only those of ``source`` if given).
 
     A name is only reverted while the symbol still carries the name the
-    plugin gave it, so later manual renames are kept.
+    plugin gave it, so later manual renames are kept.  ``progress(done,
+    total)`` is called before the first record and every
+    :data:`REMOVE_PROGRESS_INTERVAL` records (comments, tags and names
+    together) inside the undo transaction: when it raises, the whole removal
+    is reverted.  Undo records written by a newer version are left alone.
     """
+    if _records_are_newer(bv):
+        return RemoveOutcome()
     records = load_records(bv)
     outcome = RemoveOutcome()
     remaining: List[Dict[str, Any]] = []
+    total = len(records["comments"]) + len(records["tags"]) + len(records["renames"])
+    done = 0
+
+    def advance() -> None:
+        nonlocal done
+        if progress is not None and done % max(1, REMOVE_PROGRESS_INTERVAL) == 0:
+            progress(done, total)
+        done += 1
+
     with bv.undoable_transaction():
         # comments and tags first: removing a function created by the plugin takes them with it
         kept_comments: List[int] = []
         for address in records["comments"]:
+            advance()
             func = bv.get_function_at(address)
             if func is None:
                 continue
@@ -822,10 +923,11 @@ def remove_applied_detailed(bv: Any, source: Optional[str] = None) -> RemoveOutc
             if stripped != current_comment:
                 func.comment = stripped
                 outcome.cleaned += 1
-            if any(line.startswith(COMMENT_PREFIX) for line in stripped.splitlines()):
+            if any(line.startswith(COMMENT_PREFIX) for line in comment_lines(stripped)):
                 kept_comments.append(address)
         kept_tags: List[int] = []
         for address in records["tags"]:
+            advance()
             func = bv.get_function_at(address)
             if func is None:
                 continue
@@ -840,6 +942,7 @@ def remove_applied_detailed(bv: Any, source: Optional[str] = None) -> RemoveOutc
             if left:
                 kept_tags.append(address)
         for record in reversed(records["renames"]):
+            advance()
             if source is not None and record.get("source") != source:
                 remaining.append(record)
                 continue
@@ -854,7 +957,7 @@ def remove_applied_detailed(bv: Any, source: Optional[str] = None) -> RemoveOutc
             if record.get("previous_user") and isinstance(previous, str) and previous:
                 try:
                     previous_type = SymbolType(int(record.get("previous_type", 0)))
-                except (TypeError, ValueError):  # unknown value, or not a number at all
+                except (TypeError, ValueError, OverflowError):  # unknown value, not a number, or infinite
                     previous_type = SymbolType.FunctionSymbol
                 bv.define_user_symbol(Symbol(previous_type, address, previous))
             if record.get("created_function"):
@@ -863,9 +966,8 @@ def remove_applied_detailed(bv: Any, source: Optional[str] = None) -> RemoveOutc
                     bv.remove_user_function(func)
                     outcome.functions += 1
             outcome.restored += 1
-        chunks = _chunk_count(_query(bv, METADATA_KEY))
         if source is None or not (remaining or kept_comments or kept_tags):
-            _remove_records(bv, chunks)
+            _remove_records(bv)
         else:
             _store_records(bv, {"renames": list(reversed(remaining)), "comments": kept_comments, "tags": kept_tags})
     return outcome

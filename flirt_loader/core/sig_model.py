@@ -16,7 +16,7 @@ from types import MappingProxyType
 from typing import Iterator, List, Mapping, Optional, Tuple
 
 from .arch import IDA_ARCHITECTURES, arch_name
-from .constants import Feature, FunctionFlag
+from .constants import Feature, NameFlag
 
 __all__ = [
     "SigPublic",
@@ -43,11 +43,11 @@ class SigPublic:
 
     @property
     def local(self) -> bool:
-        return bool(self.flags & FunctionFlag.LOCAL)
+        return bool(self.flags & NameFlag.LOCAL)
 
     @property
     def collision(self) -> bool:
-        return bool(self.flags & FunctionFlag.UNRESOLVED_COLLISION)
+        return bool(self.flags & NameFlag.COLLISION)
 
 
 @dataclass(slots=True)
@@ -121,13 +121,13 @@ class SigHeader:
     os_types: int = 0
     app_types: int = 0
     features: int = 0
-    old_n_functions: int = 0
-    crc16: int = 0
+    short_module_count: int = 0
+    header_crc: int = 0
     ctype: bytes = bytes(12)
-    ctypes_crc16: int = 0
-    n_functions: int = 0  # version >= 6
-    pattern_size: int = 0  # version >= 8
-    unknown: int = 0  # version >= 10
+    ctype_checksum: int = 0
+    module_count: int = 0  # version >= 6
+    pattern_length: int = 0  # version >= 8
+    reserved: int = 0  # version >= 10
 
     @property
     def compressed(self) -> bool:

@@ -25,7 +25,7 @@ from .constants import (
     PATTERN_LENGTH,
     SIG_MAGIC,
     Feature,
-    ParseFlag,
+    ModuleFlag,
 )
 from .errors import EncodeError
 from .names import MAX_NAME_LENGTH
@@ -68,11 +68,11 @@ class _Encoder:
         if not isinstance(value, int) or isinstance(value, bool) or value < 0:
             raise EncodeError(f"{what} {value!r} must be a non-negative integer")
         if self.version >= 9:
-            self.out.multiple_bytes(value)
+            self.out.packed32(value)
         else:
             if value > 0x7FFF:
                 raise EncodeError(f"{what} {value:#x} needs signature version 9 or later (limit 0x7fff)")
-            self.out.max_2_bytes(value)
+            self.out.packed15(value)
 
     def node_header(self, node: SigNode) -> None:
         length = len(node.pattern)
@@ -94,12 +94,12 @@ class _Encoder:
         out = self.out
         out.u8(length)
         if length < 0x10:
-            out.max_2_bytes(variant)
+            out.packed15(variant)
         elif length <= 0x20:
-            out.multiple_bytes(variant)
+            out.packed32(variant)
         else:
-            out.multiple_bytes(variant >> 32)
-            out.multiple_bytes(variant & _MAX_U32)
+            out.packed32(variant >> 32)
+            out.packed32(variant & _MAX_U32)
         out.raw(bytes(fixed))
 
     def leaf(self, modules: Sequence[SigModule]) -> None:
@@ -121,9 +121,9 @@ class _Encoder:
             for module_index, module in enumerate(group):
                 last_flags = 0
                 if module_index < len(group) - 1:
-                    last_flags |= ParseFlag.MORE_MODULES_WITH_SAME_CRC
+                    last_flags |= ModuleFlag.MORE_SAME_CRC
                 elif group_index < len(groups) - 1:
-                    last_flags |= ParseFlag.MORE_MODULES
+                    last_flags |= ModuleFlag.MORE_CRC_GROUPS
                 self.module(module, int(last_flags))
 
     def module(self, module: SigModule, continuation: int) -> None:
@@ -152,13 +152,13 @@ class _Encoder:
                 out.u8(public.flags)
             out.raw(_encode_name(public.name, "public name"))
             if index < len(module.publics) - 1:
-                out.u8(int(ParseFlag.MORE_PUBLIC_NAMES))
+                out.u8(int(ModuleFlag.MORE_NAMES))
             else:
                 flags = continuation
                 if tails:
-                    flags |= ParseFlag.READ_TAIL_BYTES
+                    flags |= ModuleFlag.HAS_TAIL_BYTES
                 if refs:
-                    flags |= ParseFlag.READ_REFERENCED_FUNCTIONS
+                    flags |= ModuleFlag.HAS_REFERENCES
                 out.u8(int(flags))
         if tails:
             if self.version >= 8:
@@ -180,7 +180,7 @@ class _Encoder:
                     out.u8(len(raw))
                 else:
                     out.u8(0)
-                    out.multiple_bytes(len(raw))
+                    out.packed32(len(raw))
                 out.raw(raw)
 
     def tree(self, root: SigNode) -> None:
@@ -189,7 +189,7 @@ class _Encoder:
         if root.children and root.modules:
             raise EncodeError("a node cannot have both children and modules")
         out = self.out
-        out.multiple_bytes(len(root.children))
+        out.packed32(len(root.children))
         if not root.children:
             if root.modules:
                 self.leaf(root.modules)
@@ -207,7 +207,7 @@ class _Encoder:
             child_depth = depth + len(child.pattern)
             if child_depth > _MAX_DEPTH:
                 raise EncodeError(f"tree deeper than {_MAX_DEPTH} pattern bytes")
-            out.multiple_bytes(len(child.children))
+            out.packed32(len(child.children))
             if child.children:
                 stack.append((iter(child.children), child_depth))
             else:
@@ -224,11 +224,11 @@ def _check_header(sig: SigFile) -> SigHeader:
         raise EncodeError(f"arch {sig.arch!r} does not match the header processor id {header.arch_id}")
     if not isinstance(header.ctype, (bytes, bytearray)) or len(header.ctype) != 12:
         raise EncodeError("ctype must be exactly 12 bytes")
-    if sig.version < 6 and header.n_functions:
-        raise EncodeError("n_functions needs signature version 6 or later")
-    if sig.version < 8 and header.pattern_size:
-        raise EncodeError("pattern_size needs signature version 8 or later")
-    if sig.version < 10 and header.unknown:
+    if sig.version < 6 and header.module_count:
+        raise EncodeError("module_count needs signature version 6 or later")
+    if sig.version < 8 and header.pattern_length:
+        raise EncodeError("pattern_length needs signature version 8 or later")
+    if sig.version < 10 and header.reserved:
         raise EncodeError("the extra header field needs signature version 10")
     return header
 
@@ -256,17 +256,17 @@ def write_sig(sig: SigFile) -> bytes:
     out.u16le(header.os_types, "os_types")
     out.u16le(header.app_types, "app_types")
     out.u16le(header.features, "features")
-    out.u16le(header.old_n_functions, "old_n_functions")
-    out.u16le(header.crc16, "crc16")
+    out.u16le(header.short_module_count, "short_module_count")
+    out.u16le(header.header_crc, "header CRC")
     out.raw(bytes(header.ctype))
     out.u8(len(name), "library name length")
-    out.u16le(header.ctypes_crc16, "ctypes_crc16")
+    out.u16le(header.ctype_checksum, "ctype_checksum")
     if sig.version >= 6:
-        out.u32le(header.n_functions, "n_functions")
+        out.u32le(header.module_count, "module_count")
     if sig.version >= 8:
-        out.u16le(header.pattern_size, "pattern_size")
+        out.u16le(header.pattern_length, "pattern_length")
     if sig.version >= 10:
-        out.u16le(header.unknown, "unknown header field")
+        out.u16le(header.reserved, "reserved header field")
     out.raw(name)
     out.raw(body)
     return out.getvalue()
@@ -352,7 +352,7 @@ def sig_from_patterns(
     for entry in unique:
         groups.setdefault((entry.leading_bytes, entry.mask, entry.crc_len, entry.crc16), []).append(entry)
     items: List[Tuple[bytes, bytes, SigModule]] = []
-    scan_limit = 0x8000 if version >= 9 else 0x7FFF  # offsets before v9 are max_2_bytes
+    scan_limit = 0x8000 if version >= 9 else 0x7FFF  # offsets before v9 are packed15
     for (leading, mask, _, _), members in sorted(groups.items(), key=lambda item: (item[0][2], item[0][3])):
         tails = select_tail_bytes(members, tail_limit, scan_limit=scan_limit)
         for entry, tail_bytes in zip(members, tails):
@@ -369,9 +369,9 @@ def sig_from_patterns(
         os_types=os_types,
         app_types=app_types,
         features=int(Feature.COMPRESSED) if compress else 0,
-        old_n_functions=min(count, 0xFFFF),
-        n_functions=count if version >= 6 else 0,
-        pattern_size=PATTERN_LENGTH if version >= 8 else 0,
+        short_module_count=min(count, 0xFFFF),
+        module_count=count if version >= 6 else 0,
+        pattern_length=PATTERN_LENGTH if version >= 8 else 0,
     )
     return SigFile(version, arch_name(arch_id), tree, header, library_name)
 

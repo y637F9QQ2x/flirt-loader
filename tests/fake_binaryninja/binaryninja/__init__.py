@@ -1,9 +1,10 @@
 """Minimal stand-in for the Binary Ninja Python API, used only by the tests.
 
 Only the names FLIRT Loader touches (plus the common stubs the test rules ask
-for) exist here.  Signatures and enum values are copied from the Binary Ninja
-Python API; ``tests/test_api_conformance.py`` checks them against a local
-installation when one is available.  State the tests inspect (registered
+for) exist here.  The stand-ins are written for these tests; only their names,
+signatures and enum values follow the public Binary Ninja Python API
+(Vector 35 Inc., MIT license), and ``tests/test_api_conformance.py`` checks
+them against a local installation when one is available.  State the tests inspect (registered
 commands, settings, log lines, prompts, reports) lives on module-level
 lists/classes; :func:`_reset` clears it between tests.
 """
@@ -47,7 +48,7 @@ def log_error(text: Any, logger: str = "") -> None:
 
 
 # ---------------------------------------------------------------------------
-# enums (values copied from binaryninja/enums.py)
+# enums (the values of the public API's binaryninja/enums.py, for compatibility)
 # ---------------------------------------------------------------------------
 
 
@@ -210,6 +211,8 @@ class Settings:
         return True
 
     def register_setting(self, key: str, properties: str) -> bool:
+        if key in Settings.schema:
+            return False  # like Binary Ninja 6.0: a key that is already registered is refused, without raising
         try:
             props = json.loads(properties)
         except ValueError:
@@ -220,6 +223,11 @@ class Settings:
             Settings.rejected.append((key, problem))
             return False
         Settings.schema[key] = props
+        # Like the core (checked with Binary Ninja 6.0): a value saved under a deprecated key (``aliases``)
+        # moves to the new key when the setting is registered, and wins over a value saved under the new key.
+        for alias in props.get("aliases", []):
+            if alias in Settings.values:
+                Settings.values[key] = Settings.values.pop(alias)
         return True
 
     @staticmethod
@@ -251,14 +259,27 @@ class Settings:
         for scope in props.get("ignore", []):
             if scope not in _SCOPES:
                 return f"bad ignore scope {scope}"
+        aliases = props.get("aliases", [])
+        if not isinstance(aliases, list) or not all(isinstance(alias, str) and "." in alias for alias in aliases):
+            return "aliases must be an array of setting keys"
+        if any(alias in Settings.schema or alias == key for alias in aliases):
+            return "an alias is a registered key"
         return None
 
     def contains(self, key: str) -> bool:
         return key in Settings.schema
 
     def _get(self, key: str) -> Any:
-        if key in Settings.values:
-            return Settings.values[key]
+        """The stored value of ``key``; a value saved under one of its deprecated keys (``aliases``) wins.
+
+        ``values`` stands for the saved settings.  Registration moves alias
+        values to the new key; one saved under an alias later (an old settings
+        file loaded again) still applies, as it does in the core.
+        """
+        aliases = Settings.schema.get(key, {}).get("aliases", [])
+        for name in [alias for alias in aliases if isinstance(alias, str)] + [key]:
+            if name in Settings.values:
+                return Settings.values[name]
         if key in Settings.schema:
             return Settings.schema[key].get("default")
         return None

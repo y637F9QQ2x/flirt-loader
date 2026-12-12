@@ -37,20 +37,76 @@ def _set(key, value):
 
 
 def test_settings_registration(plugin_env):
-    assert bn.Settings.groups == {"flirtloader": "FLIRT Loader"}
+    assert bn.Settings.groups == {"flirt_loader": "FLIRT Loader"}
     assert set(bn.Settings.schema) == {key for key, _ in plugin_env.SETTINGS}
     assert bn.Settings.rejected == []
+
+
+def test_every_setting_uses_the_package_group_and_lists_its_1_0_0_key(plugin_env):
+    """Keys follow ``flirt_loader.<name>``; the key 1.0.0 used (``flirtloader.<name>``) is a schema alias."""
+    assert plugin_env.GROUP == "flirt_loader" and plugin_env.LEGACY_GROUP == "flirtloader"
+    assert plugin_env.DIRECTORY_KEY == "flirt_loader.signatureDirectory"
+    for key, properties in plugin_env.SETTINGS:
+        group, name = key.split(".", 1)
+        assert group == "flirt_loader" and "." not in name, key
+        assert bn.Settings.schema[key]["aliases"] == [f"flirtloader.{name}"], key
+    assert len({key for key, _ in plugin_env.SETTINGS}) == len(plugin_env.SETTINGS) == 10
+
+
+def test_values_saved_by_1_0_0_keep_applying(plugin_env, tmp_path):
+    """Settings saved under the 1.0.0 keys are carried over to the new keys when the plugin registers them."""
+    bn.Settings._reset()  # start like Binary Ninja does: the settings file is read before the plugin registers
+    saved = {
+        "flirtloader.minimumConfidence": 70,
+        "flirtloader.renameNamedFunctions": True,
+        "flirtloader.verifyReferences": False,
+        "flirtloader.applyModuleNames": False,
+        "flirtloader.createFunctions": False,
+        "flirtloader.demangleNames": False,
+        "flirtloader.applyPrototypes": True,
+        "flirtloader.addComments": False,
+        "flirtloader.addTags": False,
+        "flirtloader.signatureDirectory": str(tmp_path),
+    }
+    bn.Settings.values.update(saved)  # what settings.json of a 1.0.0 user holds
+    plugin_env._register_settings()
+    assert bn.Settings.rejected == [] and not any(key.startswith("flirtloader.") for key in bn.Settings.values)
+    assert bn.Settings.values["flirt_loader.minimumConfidence"] == 70
+    options = plugin_env.read_options()
+    assert options == plugin_env.Options(
+        min_confidence=0.7, rename_named=True, verify_references=False, apply_module_names=False,
+        add_comments=False, create_functions=False, add_tags=False, demangle_names=False, apply_prototypes=True,
+    )
+    assert plugin_env._signature_directory() == str(tmp_path)
+    _set("flirt_loader.minimumConfidence", 20)
+    assert plugin_env.read_options().min_confidence == 0.2
+    plugin_env._remember_directory(str(tmp_path / "missing" / "x.sig"))  # new values are written to the new key
+    assert bn.Settings.values["flirt_loader.signatureDirectory"] == str(tmp_path / "missing")
+    assert "flirtloader.signatureDirectory" not in bn.Settings.values
+
+
+def test_registering_the_settings_again_does_not_warn(plugin_env, monkeypatch):
+    """A second copy of the plugin (or a reload) registers existing keys: Binary Ninja refuses them quietly."""
+    plugin_env._register_settings()  # plugin_env registered them once already
+    assert not any("could not register setting" in line for level, line, _ in bn.LOG if level == "warn")
+    assert set(bn.Settings.schema) == {key for key, _ in plugin_env.SETTINGS}
+    # a key that really could not be registered is still reported
+    bn.Settings._reset()
+    monkeypatch.setattr(bn.Settings, "register_setting", lambda self, key, properties: False)
+    plugin_env._register_settings()
+    warned = [line for level, line, _ in bn.LOG if level == "warn" and "could not register setting" in line]
+    assert len(warned) == len(plugin_env.SETTINGS)
 
 
 def test_read_options(plugin_env):
     options = plugin_env.read_options()
     assert options == plugin_env.Options(0.5, False, True, True, True)
-    _set("flirtloader.minimumConfidence", 150)
-    _set("flirtloader.renameNamedFunctions", True)
-    _set("flirtloader.addComments", False)
+    _set("flirt_loader.minimumConfidence", 150)
+    _set("flirt_loader.renameNamedFunctions", True)
+    _set("flirt_loader.addComments", False)
     options = plugin_env.read_options()
     assert options.min_confidence == 1.0 and options.rename_named and not options.add_comments
-    _set("flirtloader.minimumConfidence", -5)
+    _set("flirt_loader.minimumConfidence", -5)
     assert plugin_env.read_options().min_confidence == 0.0
 
 
@@ -94,14 +150,14 @@ def test_apply_shows_a_report_in_the_ui(plugin_env, pat_file):
 
 
 def test_apply_respects_settings(plugin_env, pat_file):
-    _set("flirtloader.minimumConfidence", 90)
+    _set("flirt_loader.minimumConfidence", 90)
     bv = build_view()
     bn.queue_response("open_filename", pat_file)
     plugin_env.cmd_apply(bv)
     names = _names(bv)
     assert names[COPY_AT] == "_copy_bytes" and names[STRLEN_AT] == "sub_401000"
-    _set("flirtloader.minimumConfidence", 10)
-    _set("flirtloader.renameNamedFunctions", True)
+    _set("flirt_loader.minimumConfidence", 10)
+    _set("flirt_loader.renameNamedFunctions", True)
     bn.queue_response("open_filename", pat_file)
     plugin_env.cmd_apply(bv)
     assert _names(bv)[NAMED_AT] == "_my_strlen"
@@ -195,7 +251,8 @@ def test_remove_command(plugin_env, pat_file):
     bv = build_view()
     bn.queue_response("open_filename", pat_file)
     plugin_env.cmd_apply(bv)
-    assert plugin_env.cmd_remove(bv) == (3, 3)
+    task = plugin_env.cmd_remove(bv)
+    assert task.outcome.pair == (3, 3) and task.finished and task.can_cancel
     assert _names(bv)[STRLEN_AT] == "sub_401000"
     assert any("restored 3 name(s)" in line for _, line, _ in bn.LOG)
 

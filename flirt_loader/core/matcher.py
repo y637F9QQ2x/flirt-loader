@@ -29,14 +29,18 @@ When modules with different names match, they are told apart in this order:
 3. with a known function size, modules whose length equals it win.
 
 Only names that are still indistinguishable are returned as a collision;
-each of their confidences is divided by the number of distinct names.
+each of their confidences is divided by the number of distinct names.  At
+most :data:`MAX_COLLISION_NAMES` of them (the strongest) are returned, so a
+signature file with thousands of identical modules cannot make every result
+hold thousands of alternatives; the confidence is still divided by the full
+number of names.
 """
 
 from __future__ import annotations
 
 import itertools
 from dataclasses import dataclass
-from typing import Callable, Dict, FrozenSet, Iterable, List, NamedTuple, Optional, Sequence, Tuple, Union
+from typing import Callable, Dict, FrozenSet, Iterable, List, NamedTuple, Optional, Sequence, Set, Tuple, Union
 
 from .crc16 import flirt_crc16
 from .names import names_equivalent, normalize_reference_name
@@ -56,6 +60,8 @@ __all__ = [
     "REFERENCE_WEIGHT",
     "COLLISION_FLAG_FACTOR",
     "PAT_TAIL_WINDOW",
+    "MAX_COLLISION_NAMES",
+    "MAX_DOMINANCE_KEYS",
 ]
 
 #: Evidence (verified bytes) that yields confidence 1.0.
@@ -69,6 +75,11 @@ COLLISION_FLAG_FACTOR = 0.5
 PAT_TAIL_WINDOW = 64 * 1024 - 32 - 255
 #: At most this many names are taken from one resolver call.
 _MAX_RESOLVED_NAMES = 64
+#: Most names returned for one function when modules with different names collide.
+MAX_COLLISION_NAMES = 64
+#: Above this many distinct evidence sets among the modules matching one function, the subset rule (see the
+#: module docstring) is skipped and only the extent rules apply; only crafted signature files get there.
+MAX_DOMINANCE_KEYS = 128
 
 
 @dataclass(frozen=True)
@@ -394,13 +405,16 @@ class _Accepted(NamedTuple):
     unresolved: int
 
 
-def _dominated(weaker: _Accepted, stronger: _Accepted, regions: Dict[int, int]) -> bool:
-    """True if ``stronger`` verified everything ``weaker`` verified, and more."""
-    low = regions[id(weaker.candidate)]
-    high = regions[id(stronger.candidate)]
-    if low & ~high or not weaker.verified <= stronger.verified:
+#: What a matching module verified: the compared byte offsets (bit set) and the verified references.
+_Evidence = Tuple[int, FrozenSet[Tuple[int, str]]]
+
+
+def _dominated_key(low: _Evidence, high: _Evidence) -> bool:
+    """True if evidence ``high`` covers everything evidence ``low`` covers, and more."""
+    (low_region, low_verified), (high_region, high_verified) = low, high
+    if low_region & ~high_region or not low_verified <= high_verified:
         return False
-    return low != high or weaker.verified != stronger.verified
+    return low_region != high_region or low_verified != high_verified
 
 
 def _drop_unless(groups: Dict[Tuple[str, int], List[_Accepted]], keep: Callable[[_Accepted], bool]) -> None:
@@ -412,22 +426,35 @@ def _drop_unless(groups: Dict[Tuple[str, int], List[_Accepted]], keep: Callable[
 
 
 def _narrow(groups: Dict[Tuple[str, int], List[_Accepted]], extent: Optional[FunctionExtent]) -> None:
-    """Drop the names that other matching names rule out (see the module docstring); edits ``groups``."""
+    """Drop the names that other matching names rule out (see the module docstring); edits ``groups``.
+
+    A name loses when every module giving it is dominated by a module of
+    another name.  Dominance depends only on a module's evidence (compared
+    offsets, verified references), so it is decided once per distinct
+    evidence instead of once per pair of modules: ``owners`` maps each
+    evidence to the names whose modules have it, and "a module of another
+    name" is "an evidence owned by some name other than this one".
+    """
     if len(groups) > 1:
-        regions = {id(item.candidate): item.candidate.region() for items in groups.values() for item in items}
-        beaten = [
-            key for key, items in groups.items()
-            if all(
-                any(
-                    _dominated(item, other, regions)
-                    for other_key, others in groups.items() if other_key != key
-                    for other in others
+        owners: Dict[_Evidence, Set[Tuple[str, int]]] = {}
+        keys_of: Dict[Tuple[str, int], Set[_Evidence]] = {}
+        for group, items in groups.items():
+            for item in items:
+                evidence = (item.candidate.region(), item.verified)
+                owners.setdefault(evidence, set()).add(group)
+                keys_of.setdefault(group, set()).add(evidence)
+        if len(owners) <= MAX_DOMINANCE_KEYS:
+            evidences = list(owners)
+            stronger = {key: [other for other in evidences if _dominated_key(key, other)] for key in evidences}
+            beaten = [
+                group for group, mine in keys_of.items()
+                if all(
+                    any(len(owners[other]) > 1 or group not in owners[other] for other in stronger[key])
+                    for key in mine
                 )
-                for item in items
-            )
-        ]
-        for key in beaten:
-            del groups[key]
+            ]
+            for group in beaten:
+                del groups[group]
     if len(groups) > 1 and extent is not None and extent.other_starts:
         _drop_unless(groups, lambda item: not item.candidate.overruns(extent))
     if len(groups) > 1 and extent is not None and extent.size:
@@ -454,11 +481,14 @@ def _rank(
             if current is None or rank > current[0]:
                 best[key] = (rank, item, confidence)
     distinct = len(best)
+    shown = sorted(best.items(), key=lambda entry: (-entry[1][2], -entry[1][1].evidence, entry[0]))
+    shown = shown[:MAX_COLLISION_NAMES]
+    shown_keys = sorted(key for key, _ in shown)
     results: List[MatchResult] = []
-    for (name, offset), (_, item, confidence) in best.items():
+    for (name, offset), (_, item, confidence) in shown:
         candidate = item.candidate
         final = confidence / distinct if distinct > 1 else confidence
-        alternatives = tuple(sorted(other for other, other_offset in best if (other, other_offset) != (name, offset)))
+        alternatives = tuple(other for other, other_offset in shown_keys if (other, other_offset) != (name, offset))
         results.append(
             MatchResult(
                 name=name,

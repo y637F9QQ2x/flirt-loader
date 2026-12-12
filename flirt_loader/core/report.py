@@ -23,6 +23,7 @@ __all__ = [
     "collision_tag",
     "merge_comment",
     "strip_comment",
+    "comment_lines",
     "names_source",
     "dropped_names_reason",
     "nothing_applied_hints",
@@ -35,9 +36,14 @@ __all__ = [
 COMMENT_PREFIX = "[FLIRT]"
 #: Longest table in a report.
 MAX_REPORT_ROWS = 2000
+#: Candidate names shown in one report cell (the rest are counted).
+_CANDIDATES_SHOWN = 12
 
 _MARKDOWN_SPECIAL = re.compile(r"([\\`*_{}\[\]<>()#+\-.!|~])")
 _WHITESPACE = re.compile(r"\s+")
+#: The line breaks comments are split on.  Names may contain U+0085, U+2028 or U+2029, which
+#: ``str.splitlines`` would also split on, cutting one plugin line in two.
+_LINE_BREAK = re.compile(r"\r\n|[\r\n]")
 #: The parenthesised part of a rename tag: ``how, confidence, file`` (see :func:`rename_tag`).
 _RENAME_DETAILS = re.compile(
     r"(?:signature match|from module matched at 0x[0-9a-f]+), \d+%, (?P<source>.+)\Z", re.DOTALL
@@ -86,11 +92,15 @@ def rename_comment(rename: PlannedRename, source: str) -> str:
     return f"{COMMENT_PREFIX} {rename_tag(rename, source)}"
 
 
-def _collision_names(note: CollisionNote, limit: int) -> str:
-    names = list(note.candidates[:limit])
-    if len(note.candidates) > limit:
-        names.append(f"... {len(note.candidates) - limit} more")
+def _name_list(candidates: Sequence[str], limit: int) -> str:
+    names = list(candidates[:limit])
+    if len(candidates) > limit:
+        names.append(f"... {len(candidates) - limit} more")
     return ", ".join(names)
+
+
+def _collision_names(note: CollisionNote, limit: int) -> str:
+    return _name_list(note.candidates, limit)
 
 
 def collision_tag(note: CollisionNote, source: str, limit: int = 12) -> str:
@@ -152,9 +162,14 @@ def _ours(line: str, source: Optional[str]) -> bool:
     return source is None or names_source(line, source)
 
 
+def comment_lines(text: str) -> List[str]:
+    """The lines of a comment, split only at ``\\r\\n``, ``\\r`` and ``\\n`` (never inside a name)."""
+    return _LINE_BREAK.split(text)
+
+
 def strip_comment(comment: str, source: Optional[str] = None) -> str:
     """``comment`` without the lines this plugin wrote (only those naming ``source`` when given)."""
-    lines = [line for line in (comment or "").splitlines() if not _ours(line, source)]
+    lines = [line for line in comment_lines(comment or "") if not _ours(line, source)]
     return "\n".join(lines).strip("\n")
 
 
@@ -181,14 +196,14 @@ def _bullets(title: str, items: Sequence[str], escape: bool = True) -> List[str]
     return [f"## {title}", ""] + [f"- {escape_markdown(item) if escape else item}" for item in items] + [""]
 
 
-_CREATE_FUNCTIONS = "\"Create functions for module names\" (`flirtloader.createFunctions`)"
-_MODULE_NAMES = "\"Apply other names of a matched module\" (`flirtloader.applyModuleNames`)"
+_CREATE_FUNCTIONS = "\"Create functions for module names\" (`flirt_loader.createFunctions`)"
+_MODULE_NAMES = "\"Apply other names of a matched module\" (`flirt_loader.applyModuleNames`)"
 
 
 def dropped_names_reason(plan: Plan, *, create_functions: Optional[bool] = None, single_function: bool = False) -> str:
     """Why the names in :attr:`Plan.dropped` got no function, and what would change that (Markdown sentences).
 
-    ``create_functions`` is the user's ``flirtloader.createFunctions``
+    ``create_functions`` is the user's ``flirt_loader.createFunctions``
     setting (``None``: unknown); the plan itself records whether functions
     could be created in this run.
     """
@@ -219,7 +234,7 @@ def nothing_applied_hints(
 ) -> List[str]:
     """Likely reasons why a run applied no name, most likely first (Markdown; ``unscanned_reason`` is escaped).
 
-    ``create_functions`` (the ``flirtloader.createFunctions`` setting) and
+    ``create_functions`` (the ``flirt_loader.createFunctions`` setting) and
     ``single_function`` (the run matched one selected function) explain the
     module names that got no function, see :func:`dropped_names_reason`.
     """
@@ -237,12 +252,12 @@ def nothing_applied_hints(
         threshold = f"the {_percent(min_confidence)} " if min_confidence is not None else "the "
         hints.append(
             f"{plan.below_threshold} match(es) scored below {threshold}minimum confidence: lower \"Minimum "
-            "confidence\" (`flirtloader.minimumConfidence`) to apply them (see \"Below the confidence threshold\")."
+            "confidence\" (`flirt_loader.minimumConfidence`) to apply them (see \"Below the confidence threshold\")."
         )
     if plan.skipped_named:
         hints.append(
             f"{plan.skipped_named} function(s) already have a name: enable \"Rename named functions\" "
-            "(`flirtloader.renameNamedFunctions`) to replace them (see \"Kept existing names\")."
+            "(`flirt_loader.renameNamedFunctions`) to replace them (see \"Kept existing names\")."
         )
     if plan.collisions:
         hints.append(
@@ -280,7 +295,7 @@ def apply_report(
 
     ``problems`` (clear mismatches) are shown in bold at the top; with
     ``links`` addresses are links Binary Ninja's report view navigates to.
-    ``create_functions`` (the ``flirtloader.createFunctions`` setting) and
+    ``create_functions`` (the ``flirt_loader.createFunctions`` setting) and
     ``single_function`` explain the module names that got no function.
     """
     heading = "FLIRT Loader preview" if preview else "FLIRT Loader"
@@ -365,7 +380,7 @@ def apply_report(
                 (
                     address_cell(note.address, links),
                     escape_markdown(note.current_name),
-                    escape_markdown(", ".join(note.candidates)),
+                    escape_markdown(_name_list(note.candidates, _CANDIDATES_SHOWN)),
                     _percent(note.confidence),
                     note.reason,
                 ) + file_of(note.source)
@@ -382,7 +397,7 @@ def apply_report(
                 (
                     address_cell(item.address, links),
                     escape_markdown(item.current_name),
-                    escape_markdown(", ".join(item.candidates)),
+                    escape_markdown(_name_list(item.candidates, _CANDIDATES_SHOWN)),
                     _percent(item.confidence),
                 ) + file_of(item.source)
                 for item in plan.near_misses

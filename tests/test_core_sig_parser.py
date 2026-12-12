@@ -1,7 +1,8 @@
 """``.sig`` parser tests built on hand-assembled files.
 
-The byte strings below are written directly from the format description
-(radare2 ``libr/anal/flirt.c``), not produced by this package's writer.
+The byte strings below are synthetic: assembled by hand from the publicly
+described layout (summarised in ``flirt_loader/core/sig_parser.py``), with
+made-up names, and not produced by this package's writer.
 """
 
 from __future__ import annotations
@@ -90,8 +91,8 @@ def test_v10_header():
     assert name == "testlib"
     assert header == SigHeader(
         version=10, arch_id=0, file_types=0x800, os_types=2, app_types=0x104, features=0,
-        old_n_functions=4, crc16=0x1234, ctype=b"\x01" * 12, ctypes_crc16=0xABCD,
-        n_functions=4, pattern_size=32, unknown=7,
+        short_module_count=4, header_crc=0x1234, ctype=b"\x01" * 12, ctype_checksum=0xABCD,
+        module_count=4, pattern_length=32, reserved=7,
     )
     assert not header.compressed
 
@@ -136,7 +137,7 @@ def test_v5_uses_short_offsets_and_single_tail_and_reference():
     assert (sig.version, sig.arch, sig.library_name) == (5, "ARM", "")
     header = sig.header
     assert (header.file_types, header.os_types, header.app_types) == (0x40000, 0x10, 0x200)
-    assert (header.n_functions, header.pattern_size, header.unknown) == (0, 0, 0)
+    assert (header.module_count, header.pattern_length, header.reserved) == (0, 0, 0)
     (node,) = sig.tree.children
     assert node.pattern == bytes.fromhex("FD7BBFA9FD030091") and node.mask == b"\xff" * 8
     assert node.modules == [
@@ -303,6 +304,33 @@ def test_node_and_module_limits():
         parse_sig(KAT_V10, limits=SigLimits(max_publics_per_module=1))
     with pytest.raises(ParseError, match="longer than 5 bytes"):
         parse_sig(KAT_V10, limits=SigLimits(max_name_length=5))
+
+
+def test_file_wide_limits():
+    with pytest.raises(ParseError, match="public names in the file"):
+        parse_sig(KAT_V10, limits=SigLimits(max_publics_total=1))
+    with pytest.raises(ParseError, match="references in the file"):
+        parse_sig(KAT_V10, limits=SigLimits(max_references_total=0))
+    with pytest.raises(ParseError, match="tail bytes in the file"):
+        parse_sig(KAT_V10, limits=SigLimits(max_tail_bytes_total=0))
+    # the KAT file holds 5 public names, 3 references and 1 tail byte: exactly those totals are accepted
+    exact = SigLimits(max_publics_total=5, max_references_total=3, max_tail_bytes_total=1)
+    assert parse_sig(KAT_V10, limits=exact).tree == expected_v10_tree()
+    # versions before 8 count one tail byte and one reference per module (no count byte)
+    with pytest.raises(ParseError, match="tail bytes in the file"):
+        parse_sig(KAT_V5, limits=SigLimits(max_tail_bytes_total=0))
+    with pytest.raises(ParseError, match="references in the file"):
+        parse_sig(KAT_V5, limits=SigLimits(max_references_total=0))
+
+
+def test_compressed_leaf_of_many_tiny_names_hits_the_total_limit():
+    """3 bytes per public name: a small compressed tree would expand into millions of names without the cap."""
+    publics = bytes.fromhex("00 41 01") * 999 + bytes.fromhex("00 41 00")
+    body = bytes.fromhex("00 00 00 00 05") + publics  # root leaf: crc_len 0, crc16 0, module length 5
+    data = simple_file(10, zlib.compress(body), features=0x10)
+    assert len(parse_sig(data).tree.modules[0].publics) == 1000
+    with pytest.raises(ParseError, match="more than 100 public names in the file"):
+        parse_sig(data, limits=SigLimits(max_publics_total=100))
 
 
 def test_reference_name_length_checks():

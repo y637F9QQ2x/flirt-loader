@@ -5,7 +5,6 @@ import pytest
 from _flirt_helpers import known_pat_text
 from test_core_sig_parser import KAT_V10, KAT_V5, SIMPLE_TREE, simple_file
 from flirt_loader.core.errors import ParseError
-from flirt_loader.core.fileio import read_file_capped
 from flirt_loader.core.loader import MAX_REPORTED_LINE_ERRORS, SignatureSet, decode_text, load_signatures
 from flirt_loader.core.pat_parser import MAX_COLLECTED_ERRORS
 
@@ -23,7 +22,7 @@ def test_sig_detection_by_content():
 
 def test_sig_header_count_mismatch_and_empty_files_warn():
     data = bytearray(KAT_V10)
-    data[37] = 9  # low byte of n_functions (header offset 37)
+    data[37] = 9  # low byte of module_count (header offset 37)
     warnings = load_signatures(bytes(data)).warnings
     assert warnings == ["header announces 9 modules but the tree holds 4"]
     empty = load_signatures(simple_file(10, b"\x00"))
@@ -82,26 +81,15 @@ def test_compressed_sig_loads():
     assert signatures.module_count == 1
 
 
-def test_read_file_capped(tmp_path):
-    path = tmp_path / "x.sig"
-    path.write_bytes(b"12345")
-    assert read_file_capped(str(path)) == b"12345"
-    assert read_file_capped(str(path), 5) == b"12345"
-    with pytest.raises(ParseError, match="limit"):
-        read_file_capped(str(path), 4)
-    with pytest.raises(OSError):
-        read_file_capped(str(tmp_path / "missing.sig"))
+@pytest.mark.parametrize("data", [KAT_V10, known_pat_text().encode("ascii")])
+def test_running_out_of_memory_is_a_parse_error(monkeypatch, data):
+    from flirt_loader.core import loader
 
+    def exhausted(*args, **kwargs):
+        raise MemoryError()
 
-def test_read_file_capped_detects_growth(tmp_path, monkeypatch):
-    import os
-    import types
-
-    from flirt_loader.core import fileio
-
-    path = tmp_path / "grow.sig"
-    path.write_bytes(b"123456")
-    stale = types.SimpleNamespace(st_size=1)  # the size reported before the file grew
-    monkeypatch.setattr(fileio, "os", types.SimpleNamespace(fstat=lambda fd: stale, path=os.path))
-    with pytest.raises(ParseError, match="grew"):
-        read_file_capped(str(path), 3)
+    monkeypatch.setattr(loader, "parse_sig", exhausted)
+    monkeypatch.setattr(loader, "Matcher", exhausted)  # building the matcher of a .pat file can run out as well
+    with pytest.raises(ParseError, match="too large to load") as info:
+        load_signatures(data)
+    assert info.value.__cause__ is None and info.value.__suppress_context__

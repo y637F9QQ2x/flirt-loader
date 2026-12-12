@@ -184,6 +184,73 @@ def test_name_count_limit(monkeypatch):
         parse_pat("55" * 32 + " 00 0000 0040 :0000 _a :0001 _b :0002 _c")
 
 
+def test_total_name_limit(monkeypatch):
+    from flirt_loader.core import pat_parser
+
+    monkeypatch.setattr(pat_parser, "MAX_PAT_NAMES_TOTAL", 3)
+    two_names = "55" * 32 + " 00 0000 0040 :0000 _a ^0004 _r"
+    assert len(parse_pat(two_names)) == 1
+    with pytest.raises(ParseError, match="more than 3 names") as info:
+        parse_pat("\n".join([two_names, two_names.replace("_a", "_b")]), strict=False)  # size limits always raise
+    assert info.value.line == 2
+
+
+def test_line_spans_match_split():
+    import random
+
+    from flirt_loader.core.pat_parser import _line_spans
+
+    texts = ["", "\n", "a\n", "\n\n", "a", "a\nb", "\na\n\nb\n"]
+    rng = random.Random(42)
+    texts += ["".join(rng.choice("ab \n\r") for _ in range(rng.randrange(0, 30))) for _ in range(2000)]
+    for text in texts:
+        assert [text[start:end] for start, end in _line_spans(text)] == text.split("\n"), repr(text)
+
+
+def test_overlong_lines_are_rejected_without_parsing(monkeypatch):
+    from flirt_loader.core import pat_parser
+
+    monkeypatch.setattr(pat_parser, "MAX_PAT_LINE_LENGTH", 200)
+    assert len(COPY_LINE) <= 200
+    long_line = "55" * 32 + " 00 0000 0040 :0000 _f " + "A" * 300
+    with pytest.raises(ParseError, match="longer than 200 characters") as info:
+        parse_pat(long_line + "\n" + COPY_LINE)
+    assert info.value.line == 1
+    errors = []
+    entries = parse_pat(long_line + "\n" + COPY_LINE, strict=False, errors=errors)
+    assert [entry.names for entry in entries] == [["_copy_bytes"]] and entries[0].line == 2
+    assert errors == ["line 1: line longer than 200 characters"]
+    blank = " " * 300  # even a blank line is not looked at when it is that long
+    with pytest.raises(ParseError, match="longer than 200") as info:
+        parse_pat(COPY_LINE + "\n" + blank)
+    assert info.value.line == 2
+
+
+def test_an_overlong_tail_stops_tokenizing_early(monkeypatch):
+    from flirt_loader.core import pat_parser
+
+    class CountingTokens:
+        def __init__(self, pattern):
+            self.pattern = pattern
+            self.consumed = 0
+
+        def finditer(self, text):
+            for match in self.pattern.finditer(text):
+                self.consumed += 1
+                yield match
+
+    counting = CountingTokens(pat_parser._TOKEN)
+    monkeypatch.setattr(pat_parser, "_TOKEN", counting)
+    monkeypatch.setattr(pat_parser, "MAX_TAIL_LENGTH", 4)
+    line = "55" * 32 + " 00 0000 FFFF :0000 _f" + " AB" * 10_000
+    with pytest.raises(ParseError, match="at most 4"):
+        parse_pat(line)
+    assert counting.consumed <= 30
+    counting.consumed = 0
+    (entry,) = parse_pat("55" * 32 + " 00 0000 0040 :0000 _f AB CD")  # within the limit: parsed as before
+    assert entry.tail == b"\xab\xcd" and counting.consumed == 8
+
+
 def test_model_validation_errors_become_parse_errors(monkeypatch):
     from flirt_loader.core import pat_parser
 
@@ -204,6 +271,7 @@ def test_check_pat_name():
     assert check_pat_name("") == "empty name"
     assert "whitespace" in check_pat_name("a b")
     assert "whitespace" in check_pat_name("a\x7fb")
+    assert "control characters" in check_pat_name("a b") and "control characters" in check_pat_name("a b")
     assert "starts with" in check_pat_name("^x")
     assert "longer" in check_pat_name("x" * 20000)
     assert "Unicode" in check_pat_name("_lone\udcff")

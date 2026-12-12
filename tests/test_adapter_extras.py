@@ -421,8 +421,187 @@ def test_load_records_tolerates_bad_chunk_heads(head):
     records = adapter.load_records(bv)
     if head["chunks"] == 3:  # chunks 1 and 2 are missing: what exists is still read
         assert [r["name"] for r in records["renames"]] == ["chunked"] and records["tags"] == [5]
-    else:  # not a valid version 2 head: read as version 1.0 records
+    else:  # not a valid version 2 head: read as the single-entry layout
         assert [r["name"] for r in records["renames"]] == ["legacy"]
+
+
+@pytest.mark.parametrize("chunks", [41, 10 ** 12, 2 ** 63])
+def test_an_absurd_chunk_count_is_clamped(chunks):
+    """A crafted view announcing billions of chunks must not make Remove or Apply loop over them."""
+    bv = build_view()
+    head = {"version": 2, "chunks": chunks, "renames": 1}
+    queries = [0]
+    real_query = bv.query_metadata
+
+    def counting(key):
+        queries[0] += 1
+        return real_query(key)
+
+    bv.query_metadata = counting
+    bv.metadata[adapter.METADATA_KEY] = dict(head)
+    bv.metadata[f"{adapter.METADATA_KEY}.0"] = {"renames": [{"address": STRLEN_AT, "name": "_gone"}]}
+    records = adapter.load_records(bv)
+    assert [r["name"] for r in records["renames"]] == ["_gone"]
+    # the two summary entries (the current key and the 1.0.0 key) plus at most the chunks this version writes
+    assert queries[0] <= adapter._max_chunks() + 2 and adapter._max_chunks() == 40
+    assert adapter.remove_applied(bv) == (0, 0)
+    assert not any(key.startswith(adapter.METADATA_KEY) for key in bv.metadata)
+    bv.metadata[adapter.METADATA_KEY] = dict(head)
+    outcome = adapter.apply_plan(bv, _two_names(), source="known.pat")
+    assert outcome.applied and not outcome.failures
+    assert bv.metadata[adapter.METADATA_KEY]["chunks"] <= adapter._max_chunks()
+    assert adapter.remove_applied(bv)[0] == len(outcome.applied)
+
+
+def test_load_records_drops_impossible_addresses():
+    bv = build_view()
+    bv.metadata[adapter.METADATA_KEY] = {
+        "renames": [{"address": -1, "name": "a"}, {"address": 2 ** 70, "name": "b"}, {"address": True, "name": "c"},
+                    {"address": 5, "name": "d"}],
+        "comments": [-1, 2 ** 70, 5, 2 ** 64 - 1],
+        "tags": [2 ** 64, 5],
+    }
+    records = adapter.load_records(bv)
+    assert [r["name"] for r in records["renames"]] == ["d"]
+    assert records["comments"] == [5, 2 ** 64 - 1] and records["tags"] == [5]
+
+
+def _two_names():
+    return Plan(renames=[rename(STRLEN_AT, "_my_strlen"), rename(COPY_AT, "_copy_bytes")])
+
+
+def _newer_view():
+    bv = build_view()
+    bv.metadata[adapter.METADATA_KEY] = {"version": 3, "chunks": 1, "renames": 1, "layout": "future"}
+    bv.metadata[f"{adapter.METADATA_KEY}.0"] = {"records": [{"address": STRLEN_AT, "name": "_future"}]}
+    return bv
+
+
+def test_undo_records_of_a_newer_version_are_left_alone():
+    bv = _newer_view()
+    stored = {key: dict(value) for key, value in bv.metadata.items()}
+    assert adapter.records_summary(bv) is None
+    assert adapter.remove_applied(bv) == (0, 0) and bv.transactions == 0
+    assert bv.metadata == stored
+    outcome = adapter.apply_plan(bv, _two_names(), source="known.pat")
+    assert outcome.applied and not outcome.failures
+    assert outcome.warnings == [adapter.NEWER_RECORDS_WARNING] and "newer FLIRT Loader" in outcome.warnings[0]
+    assert bv.metadata == stored  # neither the head nor the chunk was overwritten
+    assert bv.get_function_at(STRLEN_AT).name == "_my_strlen"  # the names themselves were applied
+
+
+# ---------------------------------------------------------------------------
+# undo records saved by version 1.0.0 (under LEGACY_METADATA_KEY)
+# ---------------------------------------------------------------------------
+
+def _as_saved_by_1_0_0(bv):
+    """Move the current records to the 1.0.0 key: 1.0.0 wrote the same layout under ``flirt_loader.applied``."""
+    for key in sorted(key for key in bv.metadata if key.startswith(adapter.METADATA_KEY)):
+        bv.metadata[adapter.LEGACY_METADATA_KEY + key[len(adapter.METADATA_KEY):]] = bv.metadata.pop(key)
+
+
+def test_the_state_key_follows_the_package_name():
+    assert adapter.METADATA_KEY == "flirt_loader.state"
+    assert adapter.LEGACY_METADATA_KEY == "flirt_loader.applied"
+
+
+def test_records_saved_by_1_0_0_are_summarised_and_removed(monkeypatch):
+    monkeypatch.setattr(adapter, "RECORDS_PER_CHUNK", 1)  # several chunks, as large 1.0.0 runs wrote them
+    bv = build_view()
+    adapter.apply_plan(bv, _two_names(), source="old.sig")
+    _as_saved_by_1_0_0(bv)
+    assert sorted(bv.metadata) == ["flirt_loader.applied", "flirt_loader.applied.0", "flirt_loader.applied.1"]
+    assert adapter.records_summary(bv) == {"renames": 2, "comments": 2, "tags": 2, "sources": {"old.sig": 2}}
+    assert [record["name"] for record in adapter.load_records(bv)["renames"]] == ["_my_strlen", "_copy_bytes"]
+    outcome = adapter.remove_applied_detailed(bv)
+    assert (outcome.restored, outcome.cleaned, outcome.tags) == (2, 2, 2)
+    assert bv.get_function_at(STRLEN_AT).name == "sub_401000" and not bv.get_function_at(COPY_AT).comment
+    assert bv.metadata == {}  # the 1.0.0 entries are gone, nothing new was written
+
+
+def test_the_next_apply_moves_records_saved_by_1_0_0(monkeypatch):
+    monkeypatch.setattr(adapter, "RECORDS_PER_CHUNK", 1)
+    bv = build_view()
+    adapter.apply_plan(bv, Plan(renames=[rename(STRLEN_AT, "_old")]), source="old.sig")
+    _as_saved_by_1_0_0(bv)
+    adapter.apply_plan(bv, Plan(renames=[rename(COPY_AT, "_new")]), source="new.sig")
+    assert not any(key.startswith(adapter.LEGACY_METADATA_KEY) for key in bv.metadata)
+    head = bv.metadata[adapter.METADATA_KEY]
+    assert head["renames"] == 2 and head["sources"] == {"old.sig": 1, "new.sig": 1}
+    assert [record["name"] for record in adapter.load_records(bv)["renames"]] == ["_old", "_new"]
+    assert adapter.remove_applied(bv, "old.sig") == (1, 1)  # per-file removal still sees the old file's names
+    assert bv.get_function_at(STRLEN_AT).name == "sub_401000" and bv.get_function_at(COPY_AT).name == "_new"
+    assert adapter.remove_applied(bv) == (1, 1) and bv.metadata == {}
+
+
+def test_records_under_both_keys_are_merged():
+    """A view that 1.0.0 changed again after an upgrade holds both keys: nothing of either is lost."""
+    bv = build_view()
+    adapter.apply_plan(bv, Plan(renames=[rename(COPY_AT, "_current")]), source="b.sig")
+    current = {key: bv.metadata.pop(key) for key in list(bv.metadata)}
+    # 1.0.0 knows only its own key: its run records just its own names there
+    adapter.apply_plan(bv, Plan(renames=[rename(WRAPPER_AT, "_from_1_0_0")]), source="c.sig")
+    _as_saved_by_1_0_0(bv)
+    bv.metadata.update(current)
+    assert sorted(bv.metadata) == [adapter.LEGACY_METADATA_KEY, f"{adapter.LEGACY_METADATA_KEY}.0",
+                                   adapter.METADATA_KEY, f"{adapter.METADATA_KEY}.0"]
+    assert adapter.records_summary(bv) == {"renames": 2, "comments": 2, "tags": 2,
+                                           "sources": {"b.sig": 1, "c.sig": 1}}
+    assert [record["name"] for record in adapter.load_records(bv)["renames"]] == ["_current", "_from_1_0_0"]
+    assert adapter.remove_applied(bv) == (2, 2)
+    assert bv.get_function_at(COPY_AT).name.startswith("sub_") and bv.get_function_at(WRAPPER_AT).name.startswith("sub_")
+    assert bv.metadata == {}
+
+
+def test_a_newer_head_under_the_1_0_0_key_is_left_alone():
+    bv = build_view()
+    bv.metadata[adapter.LEGACY_METADATA_KEY] = {"version": 3, "chunks": 1, "renames": 1}
+    stored = dict(bv.metadata)
+    assert adapter.records_summary(bv) is None
+    assert adapter.remove_applied(bv) == (0, 0) and bv.metadata == stored
+    outcome = adapter.apply_plan(bv, _two_names(), source="known.pat")
+    assert outcome.warnings == [adapter.NEWER_RECORDS_WARNING] and bv.metadata == stored
+
+
+def test_a_failed_move_keeps_the_1_0_0_records():
+    """Storing happens inside the run's undo transaction: if it fails, the old entries are restored."""
+    bv = build_view()
+    adapter.apply_plan(bv, Plan(renames=[rename(STRLEN_AT, "_old")]), source="old.sig")
+    _as_saved_by_1_0_0(bv)
+    saved = {key: value for key, value in bv.metadata.items()}
+
+    def refuse(key, md, flags=None, isAuto=None):
+        raise RuntimeError("metadata store failed")
+
+    bv.store_metadata = refuse
+    with pytest.raises(RuntimeError, match="metadata store failed"):
+        adapter.apply_plan(bv, Plan(renames=[rename(COPY_AT, "_new")]), source="new.sig")
+    assert bv.metadata == saved and bv.rollbacks == 1
+
+
+def test_remove_reports_progress_inside_its_transaction(monkeypatch):
+    bv = build_view()
+    adapter.apply_plan(bv, _two_names(), source="s")  # 2 comments, 2 tags and 2 names: 6 records
+    seen = []
+    assert adapter.remove_applied_detailed(bv, progress=lambda done, total: seen.append((done, total))).pair == (2, 2)
+    assert seen == [(0, 6)]
+    monkeypatch.setattr(adapter, "REMOVE_PROGRESS_INTERVAL", 2)
+    adapter.apply_plan(bv, _two_names(), source="s")
+    seen.clear()
+    adapter.remove_applied_detailed(bv, progress=lambda done, total: seen.append((done, total)))
+    assert seen == [(0, 6), (2, 6), (4, 6)]
+
+    def stop(done, total):
+        if done == 4:  # comments and tags are already removed, the names not yet
+            raise RuntimeError("stopped")
+
+    adapter.apply_plan(bv, _two_names(), source="s")
+    with pytest.raises(RuntimeError, match="stopped"):
+        adapter.remove_applied_detailed(bv, progress=stop)
+    assert bv.rollbacks == 1  # the whole removal was reverted
+    strlen = bv.get_function_at(STRLEN_AT)
+    assert strlen.name == "_my_strlen" and strlen.comment.startswith("[FLIRT] _my_strlen") and strlen.tags
+    assert adapter.records_summary(bv)["renames"] == 2
 
 
 def test_remove_only_one_source():

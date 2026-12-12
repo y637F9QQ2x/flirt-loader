@@ -51,7 +51,7 @@ class SignatureSet:
         sig = self.sig
         if sig is None or sig.header is None:
             return None
-        return sig.header.n_functions if sig.version >= 6 else sig.header.old_n_functions
+        return sig.header.module_count if sig.version >= 6 else sig.header.short_module_count
 
     @property
     def needed_length(self) -> int:
@@ -81,20 +81,28 @@ def load_signatures(data: BytesLike, *, source: str = "", limits: Optional[SigLi
 
     ``.sig`` files are parsed completely or rejected.  ``.pat`` files are
     parsed leniently: malformed lines are skipped and reported in
-    ``warnings``; the file is rejected only if no line is valid.
+    ``warnings``; the file is rejected only if no line is valid.  A file
+    too large to hold in memory raises :class:`ParseError` as well.
     """
     if not isinstance(data, (bytes, bytearray, memoryview)):
         raise TypeError(f"signature data must be bytes, not {type(data).__name__}")
-    raw = bytes(data)
+    try:
+        return _load(bytes(data), source, limits)
+    except MemoryError:
+        raise ParseError("the signature file is too large to load") from None
+
+
+def _load(raw: bytes, source: str, limits: Optional[SigLimits]) -> SignatureSet:
+    """Parse ``raw`` and compile its matcher (see :func:`load_signatures`)."""
     if is_sig(raw):
         sig = parse_sig(raw, limits=limits)
         matcher = Matcher(sig)
         warnings: List[str] = []
         header = sig.header
         assert header is not None
-        if sig.version >= 6 and header.n_functions != matcher.module_count:
+        if sig.version >= 6 and header.module_count != matcher.module_count:
             warnings.append(
-                f"header announces {header.n_functions} modules but the tree holds {matcher.module_count}"
+                f"header announces {header.module_count} modules but the tree holds {matcher.module_count}"
             )
         if matcher.module_count == 0:
             warnings.append("the signature file contains no modules")

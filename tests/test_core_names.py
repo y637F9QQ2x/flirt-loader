@@ -20,6 +20,8 @@ def test_non_default_names(name):
 def test_control_characters():
     assert has_control_characters("a\x00b") and has_control_characters("\x7f") and has_control_characters("\x85")
     assert not has_control_characters("?foo@@YAXXZ") and not has_control_characters("é名")
+    # the Unicode line and paragraph separators would split a comment line
+    assert has_control_characters("a b") and has_control_characters("a b")
 
 
 @pytest.mark.parametrize(
