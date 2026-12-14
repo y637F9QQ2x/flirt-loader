@@ -15,6 +15,13 @@ Pure logic shared by the Binary Ninja adapter and the tests:
 * functions that already carry a non-default name keep it unless
   ``rename_named`` is set (and are listed as kept).
 
+The work of one plan is bounded whatever the signature file claims: at most
+:data:`MAX_MODULE_NAMES_PER_MATCH` module names are taken from one matched
+module, :data:`MAX_MODULE_PROPOSALS` module names from all of them, at most
+:data:`MAX_CREATED_FUNCTIONS` functions are created and
+:data:`MAX_DROPPED` dropped names are listed.  What the limits leave out is
+only counted (:attr:`Plan.over_limit`, :attr:`Plan.dropped_over_limit`).
+
 :func:`merge_file_matches` combines the results of several signature files
 before planning: when files disagree about a function, the file whose match
 verified the most bytes wins, and equally strong disagreeing files make a
@@ -40,7 +47,23 @@ __all__ = [
     "plan_renames",
     "merge_file_matches",
     "default_state",
+    "MAX_MODULE_NAMES_PER_MATCH",
+    "MAX_MODULE_PROPOSALS",
+    "MAX_CREATED_FUNCTIONS",
+    "MAX_DROPPED",
+    "CANCEL_POLL_INTERVAL",
 ]
+
+#: Module names taken from one matched module (real modules define a handful).
+MAX_MODULE_NAMES_PER_MATCH = 4096
+#: Module names proposed by one plan, over every matched module.
+MAX_MODULE_PROPOSALS = 250_000
+#: Functions one plan may create for module names.
+MAX_CREATED_FUNCTIONS = 10_000
+#: Module names without a function listed in one plan (the rest are counted).
+MAX_DROPPED = 100_000
+#: ``should_cancel`` is polled every this many steps of planning.
+CANCEL_POLL_INTERVAL = 4096
 
 _DIRECT = 0
 _MODULE = 1
@@ -121,6 +144,12 @@ class Plan:
     # how the plan was made (for explaining dropped names): the effective planning switches
     apply_module_names: bool = True
     create_functions: bool = False
+    #: module names left out because the file defines more than one plan takes (see the MAX_* limits)
+    over_limit: int = 0
+    #: module names without a function that are not listed in ``dropped`` (more than MAX_DROPPED)
+    dropped_over_limit: int = 0
+    #: planning stopped because ``should_cancel`` asked for it; the plan is empty
+    cancelled: bool = False
 
     @property
     def created(self) -> int:
@@ -136,6 +165,10 @@ def default_state(address: int) -> FunctionState:
 _Proposal = Tuple[int, str, float, int, str]  # kind, name, confidence, source address, source file
 
 
+class _Cancelled(Exception):
+    """Raised inside :func:`plan_renames` when ``should_cancel`` fires; it never leaves the function."""
+
+
 def plan_renames(
     states: Mapping[int, FunctionState],
     matches: Mapping[int, Sequence[MatchResult]],
@@ -145,6 +178,7 @@ def plan_renames(
     apply_module_names: bool = True,
     create_functions: bool = False,
     state_at: Optional[Callable[[int], Optional[FunctionState]]] = None,
+    should_cancel: Optional[Callable[[], bool]] = None,
 ) -> Plan:
     """Turn per-function match results into a deterministic rename plan.
 
@@ -152,26 +186,81 @@ def plan_renames(
     address outside ``states`` is planned with ``create_function=True`` when
     ``create_functions`` is set and ``state_at(address)`` (default:
     :func:`default_state`) describes the address; ``state_at`` returns
-    ``None`` for addresses where no function can be created.  Otherwise the
-    name is listed in :attr:`Plan.dropped`.
+    ``None`` for addresses where no function can be created (it is asked at
+    most once per address).  Otherwise the name is listed in
+    :attr:`Plan.dropped`.
+
+    The module names of a signature file are taken only up to the limits
+    :data:`MAX_MODULE_NAMES_PER_MATCH`, :data:`MAX_MODULE_PROPOSALS` and
+    :data:`MAX_CREATED_FUNCTIONS`; the names left out are counted in
+    :attr:`Plan.over_limit`.  ``should_cancel`` is polled every
+    :data:`CANCEL_POLL_INTERVAL` steps; when it returns true, planning stops
+    and an empty plan with :attr:`Plan.cancelled` set is returned.
     """
     plan = Plan(apply_module_names=apply_module_names, create_functions=create_functions)
+    try:
+        _plan_into(plan, states, matches, min_confidence=min_confidence, rename_named=rename_named,
+                   apply_module_names=apply_module_names, create_functions=create_functions,
+                   lookup=state_at if state_at is not None else default_state, should_cancel=should_cancel)
+    except _Cancelled:
+        return Plan(apply_module_names=apply_module_names, create_functions=create_functions, cancelled=True)
+    return plan
+
+
+def _plan_into(
+    plan: Plan,
+    states: Mapping[int, FunctionState],
+    matches: Mapping[int, Sequence[MatchResult]],
+    *,
+    min_confidence: float,
+    rename_named: bool,
+    apply_module_names: bool,
+    create_functions: bool,
+    lookup: Callable[[int], Optional[FunctionState]],
+    should_cancel: Optional[Callable[[], bool]],
+) -> None:
     proposals: Dict[int, List[_Proposal]] = {}
     collided: Dict[int, CollisionNote] = {}
     extra: Dict[int, FunctionState] = {}
     dropped: Dict[Tuple[int, str], DroppedName] = {}
-    lookup = state_at if state_at is not None else default_state
+    rejected: Set[int] = set()  # addresses state_at refused: never asked again
+    steps = 0
+    budget = MAX_MODULE_PROPOSALS
+
+    def step() -> None:
+        nonlocal steps
+        steps += 1
+        if should_cancel is not None and steps % CANCEL_POLL_INTERVAL == 0 and should_cancel():
+            raise _Cancelled()
+
+    def drop(target: int, name: str, origin: int, source: str) -> None:
+        key = (target, name)
+        if key in dropped:
+            return
+        if len(dropped) >= MAX_DROPPED:
+            plan.dropped_over_limit += 1
+            return
+        dropped[key] = DroppedName(target, name, origin, source)
 
     def propose(target: int, kind: int, name: str, confidence: float, origin: int, source: str) -> None:
+        step()
         if target not in states and target not in extra:
-            found = lookup(target) if create_functions else None
+            if not create_functions or target in rejected:
+                drop(target, name, origin, source)
+                return
+            if len(extra) >= MAX_CREATED_FUNCTIONS:
+                plan.over_limit += 1
+                return
+            found = lookup(target)
             if found is None:
-                dropped.setdefault((target, name), DroppedName(target, name, origin, source))
+                rejected.add(target)
+                drop(target, name, origin, source)
                 return
             extra[target] = found
         proposals.setdefault(target, []).append((kind, name, confidence, origin, source))
 
     for address in sorted(matches):
+        step()
         results = list(matches[address])
         if not results:
             continue
@@ -202,13 +291,26 @@ def plan_renames(
             propose(address + best_result.offset, kind, best_result.name, best_result.confidence, address,
                     best_result.source)
         if apply_module_names:
-            for offset, name, _local in best_result.publics:
-                if (offset, name) == (best_result.offset, best_result.name) or not 0 < offset < limit:
+            publics = best_result.publics
+            primary = (best_result.offset, best_result.name)
+            primary_seen = False
+            taken = 0
+            for index, (offset, name, _local) in enumerate(publics):
+                if not primary_seen and (offset, name) == primary:
+                    primary_seen = True  # the matched name itself, handled above
+                    continue
+                if taken >= MAX_MODULE_NAMES_PER_MATCH or budget <= 0:
+                    plan.over_limit += len(publics) - index
+                    break
+                taken += 1
+                budget -= 1
+                if (offset, name) == primary or not 0 < offset < limit:
                     continue
                 propose(address + offset, _MODULE, name, best_result.confidence, address, best_result.source)
 
     collisions: Dict[int, CollisionNote] = dict(collided)
     for target in sorted(proposals):
+        step()
         entries = proposals[target]
         if target in collided:
             allowed: Set[str] = set(collided[target].candidates)
@@ -240,7 +342,6 @@ def plan_renames(
         )
     plan.collisions = [collisions[address] for address in sorted(collisions)]
     plan.dropped = [dropped[key] for key in sorted(dropped)]
-    return plan
 
 
 def merge_file_matches(

@@ -55,7 +55,8 @@ to it. The report has:
   (enable `flirt_loader.renameNamedFunctions`), a selected function that is
   an import stub, or module names that got no function (with
   `flirt_loader.createFunctions` on, because their address is not executable
-  code or holds an import; with it off, the hint names the setting);
+  code, lies inside an instruction of an existing function or holds an import;
+  with it off, the hint names the setting);
 - tables: applied names (with the function whose match produced each name),
   collisions and conflicts, matches below the confidence threshold, kept
   existing names, and module names without a function. Each table shows at
@@ -80,7 +81,7 @@ sidebar to review them.
 | `flirt_loader.renameNamedFunctions` | Rename named functions | false | Also rename functions whose current name is not an auto-generated one such as `sub_401000`. When off, the report lists the names that were kept. |
 | `flirt_loader.verifyReferences` | Verify referenced names | true | Reject a module when a name it references differs from the symbol the code actually refers to, and use referenced names that match to tell colliding modules apart. |
 | `flirt_loader.applyModuleNames` | Apply other names of a matched module | true | Apply the other public names of a matched module to the functions that start at their offsets. |
-| `flirt_loader.createFunctions` | Create functions for module names | true | Where a matched module defines a name at an offset that has no function, create a function there (only inside the module and in executable code). |
+| `flirt_loader.createFunctions` | Create functions for module names | true | Where a matched module defines a name at an offset that has no function, create a function there (only inside the module, in executable code and not inside an instruction of an existing function). |
 | `flirt_loader.demangleNames` | Demangle C++ names | true | Show MSVC (`?name@@...`) and Itanium (`_Z...`) mangled names demangled; the mangled name stays the symbol's raw name. |
 | `flirt_loader.applyPrototypes` | Apply prototypes from mangled names | false | Set the function type an MSVC or Itanium mangled name encodes, for functions without a user-defined type. "Remove applied names and comments" does not revert prototypes; use Edit > Undo for that. |
 | `flirt_loader.addComments` | Add comments | true | Add a function comment for each applied name and for each collision that was not renamed. |
@@ -172,9 +173,10 @@ the function. With `flirt_loader.applyModuleNames` on, the module's other
 public names name the functions at those offsets (only offsets inside the
 module length). Where no function starts at such an offset, one is created
 when `flirt_loader.createFunctions` is on and the address is executable code
-of the view that does not hold an import or external symbol (the report marks
-it "new function"); otherwise the report lists the name under "Module names
-without a function", with the reason.
+of the view that does not hold an import or external symbol and does not lie
+inside an instruction of an existing function (the report marks it "new
+function"); otherwise the report lists the name under "Module names without a
+function", with the reason.
 A function's own match wins over a name coming from another module; two
 modules proposing different names for one address cancel each other and are
 reported as a conflict. Functions that already carry a non-default name are

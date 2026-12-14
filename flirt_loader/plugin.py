@@ -104,7 +104,8 @@ _DEFINITIONS: Tuple[Tuple[str, dict], ...] = (
     ("createFunctions", _setting(
         "Create functions for module names", "boolean", True,
         "When a matched module defines a name at an offset where Binary Ninja has no function, create a function "
-        "there (only inside the module, in executable code). \"Remove applied names and comments\" removes "
+        "there (only inside the module, in executable code, not inside an instruction of an existing function). "
+        "\"Remove applied names and comments\" removes "
         "these functions again.",
     )),
     ("demangleNames", _setting(

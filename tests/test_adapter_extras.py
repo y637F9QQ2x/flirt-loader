@@ -70,6 +70,58 @@ def test_state_at():
     assert adapter.state_at(bv, STRLEN_AT) is None
 
 
+def test_state_at_refuses_the_middle_of_an_existing_instruction():
+    bv = build_view()
+    start = 0x401500  # free code bytes of the fixture view
+    func = bv.add_function(start, instructions=[(start, 3), (start + 3, 5), (start + 8, 2)])
+    assert adapter.state_at(bv, start + 1) is None  # inside the first instruction
+    assert adapter.state_at(bv, start + 2) is None
+    assert adapter.state_at(bv, start + 5) is None  # inside the second
+    assert adapter.state_at(bv, start + 9) is None  # inside the last
+    # instruction boundaries of the function and the bytes after it stay allowed
+    assert adapter.state_at(bv, start + 3) == FunctionState(start + 3, f"sub_{start + 3:x}", True)
+    assert adapter.state_at(bv, start + 8) == FunctionState(start + 8, f"sub_{start + 8:x}", True)
+    assert adapter.state_at(bv, start + 10) == FunctionState(start + 10, f"sub_{start + 10:x}", True)
+    assert adapter.state_at(bv, start) == FunctionState(start, f"sub_{start:x}", True)  # the function itself
+    bv.define_auto_symbol(bn.Symbol(bn.SymbolType.FunctionSymbol, start + 3, "exported_inner"))
+    assert adapter.state_at(bv, start + 3) == FunctionState(start + 3, "exported_inner", False)
+
+    # bytes a function covers but whose instruction it does not know are allowed, as before
+    gap = start + 0x40
+    bv.add_function(gap, instructions=[(gap, 2), (gap + 8, 2)])
+    assert [item.start for item in bv.get_functions_containing(gap + 4)] == [gap]
+    assert adapter.state_at(bv, gap + 4) == FunctionState(gap + 4, f"sub_{gap + 4:x}", True)
+    assert adapter.state_at(bv, gap + 1) is None
+
+    # overlapping functions: one that does not know the instruction does not hide one that does
+    outer, inner = start + 0x80, start + 0x70
+    bv.add_function(outer, size=0x20)  # covers outer..outer+0x20, no instructions known
+    bv.add_function(inner, instructions=[(inner, 4), (outer + 4, 4)])  # covers inner..outer+8
+    assert {item.start for item in bv.get_functions_containing(outer + 6)} == {inner, outer}
+    assert adapter.state_at(bv, outer + 6) is None
+    assert adapter.state_at(bv, outer + 4) == FunctionState(outer + 4, f"sub_{outer + 4:x}", True)
+    assert adapter.state_at(bv, outer + 0x10) == FunctionState(outer + 0x10, f"sub_{outer + 0x10:x}", True)
+
+    # a view that reports no containing functions (None) and any error while asking
+    original = bv.get_functions_containing
+    bv.get_functions_containing = lambda addr, plat=None: None
+    assert adapter.state_at(bv, start + 1) == FunctionState(start + 1, f"sub_{start + 1:x}", True)
+    bv.get_functions_containing = original
+
+    def broken(addr, arch=None):
+        raise RuntimeError("no instructions yet")
+
+    func.get_instruction_containing_address = broken
+    assert adapter.state_at(bv, start + 3) is None
+    assert adapter.state_at(bv, start + 0x200) == FunctionState(start + 0x200, f"sub_{start + 0x200:x}", True)
+
+    def gone(addr, plat=None):
+        raise RuntimeError("view closed")
+
+    bv.get_functions_containing = gone
+    assert adapter.state_at(bv, start + 0x200) is None
+
+
 def test_entry_functions():
     bv = build_view()
     assert adapter.entry_functions(bv) == []
@@ -685,3 +737,66 @@ def test_remove_skips_functions_that_are_gone():
     outcome = adapter.remove_applied_detailed(bv)
     assert (outcome.restored, outcome.functions, outcome.cleaned, outcome.tags) == (1, 0, 0, 0)
     assert HELPER_AT  # fixture constant in use
+
+
+# ---------------------------------------------------------------------------
+# cancelling "Apply": the whole run is reverted
+# ---------------------------------------------------------------------------
+
+def _view_state(bv):
+    return (
+        {func.start: (func.name, func.comment, [tag.data for tag in func.tags]) for func in bv.functions},
+        {address: symbol.name for address, symbol in bv._user_symbols.items()},
+        dict(bv.metadata),
+    )
+
+
+def _many_creations(count):
+    base = 0x401500  # free code bytes of the fixture view
+    return Plan(renames=[rename(base + index, f"_n{index}", create=True, via_module=True, origin=STRLEN_AT)
+                         for index in range(count)],
+                collisions=[CollisionNote(WRAPPER_AT, "sub_401020", ("_a", "_b"), 1.0, "collision")])
+
+
+def test_apply_can_be_cancelled_and_reverts_everything():
+    bv = build_view()
+    adapter.apply_plan(bv, Plan(renames=[rename(STRLEN_AT, "_earlier")]), source="old.sig")
+    before = _view_state(bv)
+    polls = []
+
+    def should_cancel():
+        polls.append(1)
+        return len(polls) > 1  # false before the first name, true at the second poll
+
+    count = adapter.APPLY_CANCEL_INTERVAL + 44
+    outcome = adapter.apply_plan(bv, _many_creations(count), source="lib.sig", should_cancel=should_cancel)
+    assert outcome.cancelled and outcome.applied == [] and outcome.created == 0 and not outcome.failures
+    assert len(polls) == 2 and bv.rollbacks == 1
+    assert _view_state(bv) == before  # no function, name, comment, tag or undo record of the run is left
+    assert adapter.records_summary(bv)["renames"] == 1
+
+
+def test_apply_polls_for_cancellation_only_every_few_hundred_names():
+    bv = build_view()
+    polls = []
+    count = 2 * adapter.APPLY_CANCEL_INTERVAL + 10
+    outcome = adapter.apply_plan(bv, _many_creations(count), source="lib.sig",
+                                 should_cancel=lambda: polls.append(1) or False)
+    assert not outcome.cancelled and len(outcome.applied) == count and outcome.created == count
+    assert len(polls) == 3  # before names 0, 256 and 512 (the collision note is step 522: no poll)
+    assert bv.rollbacks == 0 and bv.get_function_at(0x401500).name == "_n0"
+
+
+def test_apply_cancelled_while_writing_collision_notes_reverts_the_names_too():
+    bv = build_view()
+    polls = []
+
+    def should_cancel():
+        polls.append(1)
+        return len(polls) > 1
+
+    plan = _many_creations(adapter.APPLY_CANCEL_INTERVAL)  # steps 0-255 are names, the collision note is 256
+    before = _view_state(bv)
+    outcome = adapter.apply_plan(bv, plan, source="lib.sig", should_cancel=should_cancel)
+    assert outcome.cancelled and outcome.applied == [] and len(polls) == 2
+    assert _view_state(bv) == before and bv.rollbacks == 1

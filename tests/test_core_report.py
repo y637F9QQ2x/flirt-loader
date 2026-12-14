@@ -1,23 +1,41 @@
 from __future__ import annotations
 
+import re
+
 import pytest
 
 from _flirt_helpers import known_pat_text
 from test_core_sig_parser import KAT_V10
+from flirt_loader.core.constants import Feature
 from flirt_loader.core.loader import load_signatures
-from flirt_loader.core.planner import CollisionNote, NearMiss, Plan, PlannedRename
+from flirt_loader.core.planner import (
+    CollisionNote,
+    DroppedName,
+    FunctionState,
+    KeptName,
+    NearMiss,
+    Plan,
+    PlannedRename,
+    plan_renames,
+)
 from flirt_loader.core import report
 from flirt_loader.core.report import (
     COMMENT_PREFIX,
+    MAX_NAME_SHOWN,
+    FileRow,
     apply_report,
     collision_comment,
+    collision_tag,
     comment_lines,
     escape_markdown,
     info_report,
     merge_comment,
+    names_source,
     rename_comment,
     strip_comment,
 )
+from flirt_loader.core.sig_model import SigFile, SigHeader, SigModule, SigNode, SigPublic
+from flirt_loader.core.sig_writer import write_sig
 
 RENAME = PlannedRename(0x401000, "sub_401000", "_strlen", 0.875, 0x401000, False)
 MODULE_RENAME = PlannedRename(0x401040, "sub_401040", "_helper", 0.5, 0x401000, True)
@@ -126,3 +144,118 @@ def test_info_report_for_sig_and_pat():
     pat_text = info_report(load_signatures(with_bad_line.encode()))
     assert "| Format | .pat |" in pat_text and "| Modules | 3 |" in pat_text and "## Warnings" in pat_text
     assert "# FLIRT signature file: unnamed" in pat_text
+
+
+# ---------------------------------------------------------------------------
+# hostile name lengths: reports, comments and tags stay bounded
+# ---------------------------------------------------------------------------
+
+REPORT_LIMIT = 16 * 1024 * 1024
+LINE_LIMIT = 64 * 1024
+LONG = 16384  # the longest name the parsers accept (names.MAX_NAME_LENGTH)
+CLIPPED = re.escape(escape_markdown(f"... ({LONG} characters)"))
+_UNESCAPED_PIPE = re.compile(r"(?<!\\)\|")
+
+
+def _long_sig(count: int, name_of) -> bytes:
+    """A compressed .sig: ``count`` modules (no CRC block, length 1) behind one fixed byte 0x55."""
+    modules = [SigModule(0, 0, 1, [SigPublic(0, name_of(index))]) for index in range(count)]
+    header = SigHeader(version=10, features=int(Feature.COMPRESSED), short_module_count=min(count, 0xFFFF),
+                       module_count=count, pattern_length=32)
+    return write_sig(SigFile(10, "", SigNode(b"", b"", [SigNode(b"\x55", b"\xff", [], modules)], []), header))
+
+
+def _check_bounded(markdown: str) -> None:
+    assert len(markdown) <= REPORT_LIMIT
+    lines = markdown.splitlines()
+    assert max(len(line) for line in lines) <= LINE_LIMIT
+    columns = None
+    for line in lines:
+        if not line.startswith("|"):
+            columns = None  # a table ends at the first line that is not a row
+            continue
+        count = len(_UNESCAPED_PIPE.findall(line))
+        if columns is None:
+            columns = count  # the header
+        assert count == columns, line[:200]
+
+
+@pytest.mark.parametrize("min_confidence", [0.5, 0.0])
+def test_twelve_colliding_long_names_keep_the_report_bounded(min_confidence):
+    """A tiny .sig (12 modules, 16 KiB names, one fixed byte) used to give hundreds of MiB of Markdown."""
+    data = _long_sig(12, lambda index: chr(65 + index) + "_" * (LONG - 1))
+    assert len(data) < 1024
+    signatures = load_signatures(data, source="long.sig")
+    found = signatures.matcher.match(b"\x55\x8b\xec" + bytes(40))
+    assert len(found) == 12 and all(result.collision for result in found)
+    addresses = [0x1000 + 0x10 * index for index in range(2001)]
+    states = {address: FunctionState(address, f"sub_{address:x}", True) for address in addresses}
+    plan = plan_renames(states, {address: found for address in addresses}, min_confidence=min_confidence)
+    listed = plan.near_misses if min_confidence else plan.collisions
+    assert len(listed) == 2001
+    for links in (True, False):
+        markdown = apply_report("long.sig", plan, [], scanned=2001, preview=True, links=links)
+        _check_bounded(markdown)
+        assert "more row(s) not shown" in markdown
+        shown = sum(1 for line in markdown.splitlines() if line.startswith("| ") and "sub\\_" in line)
+        more = int(re.search(r"\.\.\. (\d+) more row\(s\) not shown", markdown).group(1))
+        assert shown + more == 2001 and shown < report.MAX_REPORT_ROWS
+        assert re.search(CLIPPED, markdown)
+
+
+def test_long_names_in_every_table_are_clipped():
+    long_name = "_." * (LONG // 2)
+    tricky = "\\" * 255 + "|" * (LONG - 255)  # clipped between a backslash and a pipe
+    renames = [PlannedRename(0x10 + index, long_name, tricky, 1.0, 0x10, False, False, long_name)
+               for index in range(3)]
+    plan = Plan(
+        renames=renames,
+        collisions=[CollisionNote(0x100, long_name, (long_name, tricky), 1.0, "conflict", long_name)],
+        near_misses=[NearMiss(0x200, long_name, (long_name,) * 12, 0.1, long_name)],
+        kept=[KeptName(0x300, long_name, tricky, 1.0, long_name)],
+        dropped=[DroppedName(0x400, long_name, 0x10, long_name)],
+        matched=5,
+    )
+    files = [FileRow(long_name, "386", 1, 1, 1, tricky), FileRow("b.sig")]
+    for links in (True, False):
+        markdown = apply_report("x", plan, renames, scanned=5, files=files, links=links)
+        _check_bounded(markdown)
+        rows = [line for line in markdown.splitlines() if line.startswith("| ") and ("0x" in line or "386" in line)]
+        assert len(rows) == 3 + 1 + 1 + 1 + 1 + 1
+        for line in rows:
+            assert re.search(CLIPPED, line), line[:120]
+            assert len(line) < 40 * MAX_NAME_SHOWN
+
+
+def test_info_report_of_many_long_names_is_bounded():
+    data = _long_sig(2001, lambda index: f"{index:05d}" + "_" * (LONG - 5))
+    markdown = info_report(load_signatures(data, source="names.sig"))
+    _check_bounded(markdown)
+    assert "## Names (2001)" in markdown and re.search(CLIPPED, markdown)
+
+
+def test_comments_and_tags_of_long_collisions_are_bounded():
+    candidates = tuple(chr(65 + index) + "_" * (LONG - 1) for index in range(12))
+    note = CollisionNote(0x10, "sub_10", candidates, 1.0, "collision")
+    tag = collision_tag(note, "a.sig")
+    comment = collision_comment(note, "a.sig")
+    assert len(comment) <= 12 * (MAX_NAME_SHOWN + 32) + 64
+    assert len(tag) < len(comment)
+    assert names_source(tag, "a.sig") and names_source(comment, "a.sig") and not names_source(tag, "b.sig")
+    assert comment.count(f"... ({LONG} characters)") == 12
+    assert strip_comment(f"mine\n{comment}") == "mine" and strip_comment(comment, "a.sig") == ""
+
+
+def test_short_names_are_never_clipped():
+    name = "x" * MAX_NAME_SHOWN
+    note = CollisionNote(0x10, "sub_10", (name, "_b"), 1.0, "collision")
+    assert collision_tag(note, "s") == f"collision: {name}, _b (s)"
+
+
+def test_tables_stop_at_the_character_limit(monkeypatch):
+    monkeypatch.setattr(report, "MAX_TABLE_CHARS", 100)
+    renames = [PlannedRename(i, "sub", f"_f{i}", 1.0, i, False) for i in range(50)]
+    text = apply_report("x", Plan(renames=renames), renames, scanned=50, links=False)
+    rows = [line for line in text.splitlines() if line.startswith("| 0x")]
+    assert 1 < len(rows) < 50
+    assert f"... {50 - len(rows)} more row(s) not shown" in text

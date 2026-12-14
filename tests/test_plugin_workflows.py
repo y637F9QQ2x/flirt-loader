@@ -13,6 +13,7 @@ from _bn_fixtures import COPY_AT, IMPORT_AT, NAMED_AT, STRLEN, STRLEN_AT, WRAPPE
 from _flirt_helpers import KNOWN_FUNCTIONS, known_pat_text, make_pat_line
 from flirt_loader import bn_adapter as adapter
 from flirt_loader import runner
+from flirt_loader.core import planner
 from flirt_loader.core.constants import Feature
 from flirt_loader.core.pat_parser import parse_pat
 from flirt_loader.core.sig_writer import build_sig, sig_from_patterns, write_sig
@@ -155,10 +156,14 @@ def test_preview_changes_nothing(plugin_env, pat_file):
     assert any("3 name(s) would be applied" in line for _, line, _ in bn.LOG)
 
 
-def _module_pat(tmp_path):
-    """The wrapper's module also names the code 8 bytes in (where no function starts)."""
+#: the wrapper's instruction after its 5-byte call at +6 (WRAPPER_INSTRUCTIONS): a boundary where no function starts
+TAIL_AT = WRAPPER_AT + 11
+
+
+def _module_pat(tmp_path, tail=TAIL_AT - WRAPPER_AT):
+    """The wrapper's module also names the code ``tail`` bytes in (where no function starts)."""
     item = KNOWN_FUNCTIONS[1]
-    line = make_pat_line(item["code"], item["variant"], [(0, "_wrapper"), (8, "_wrapper_tail")], item["refs"])
+    line = make_pat_line(item["code"], item["variant"], [(0, "_wrapper"), (tail, "_wrapper_tail")], item["refs"])
     path = tmp_path / "module.pat"
     path.write_text(line + "\n---\n", encoding="ascii")
     return str(path)
@@ -170,14 +175,33 @@ def test_current_function_command_changes_only_that_function(plugin_env, tmp_pat
     bn.queue_response("open_filename", path)
     result = plugin_env.cmd_apply_function(bv, bv.get_function_at(WRAPPER_AT)).outcome
     assert [(r.address, r.new_name) for r in result.applied] == [(WRAPPER_AT, "_wrapper")]
-    assert bv.get_function_at(WRAPPER_AT + 8) is None and result.plan.dropped == []
+    assert bv.get_function_at(TAIL_AT) is None and result.plan.dropped == []
     # the whole-view command creates the module's other function
     bn.queue_response("open_filename", path)
     result = plugin_env.cmd_apply(bv).outcome
-    assert [(r.address, r.create_function) for r in result.applied] == [(WRAPPER_AT + 8, True)]
-    assert bv.get_function_at(WRAPPER_AT + 8).name == "_wrapper_tail"
+    assert [(r.address, r.create_function) for r in result.applied] == [(TAIL_AT, True)]
+    assert bv.get_function_at(TAIL_AT).name == "_wrapper_tail"
     assert plugin_env.cmd_remove(bv).outcome.pair == (2, 2)
-    assert bv.get_function_at(WRAPPER_AT + 8) is None
+    assert bv.get_function_at(TAIL_AT) is None
+
+
+def test_no_function_is_created_inside_an_instruction_of_an_existing_function(plugin_env, tmp_path):
+    """A module name 8 bytes into the wrapper lies inside its call instruction (+6, 5 bytes): it is dropped."""
+    bn.UI_ENABLED = True
+    inside = WRAPPER_AT + 8
+    bv = build_view()
+    wrapper = bv.get_function_at(WRAPPER_AT)
+    assert wrapper.get_instruction_containing_address(inside) == WRAPPER_AT + 6
+    assert adapter.state_at(bv, inside) is None
+    bn.queue_response("open_filename", _module_pat(tmp_path, tail=8))
+    result = plugin_env.cmd_apply(bv).outcome
+    assert [(r.address, r.create_function) for r in result.applied] == [(WRAPPER_AT, False)]
+    assert [(d.address, d.name) for d in result.plan.dropped] == [(inside, "_wrapper_tail")]
+    assert result.plan.create_functions is True and result.plan.created == 0
+    assert bv.get_function_at(inside) is None and bv.get_symbol_at(inside) is None
+    (_, markdown, _), = bv.reports
+    section = markdown.split("## Module names without a function")[1]
+    assert "lies inside an instruction of an existing function" in section
 
 
 def test_function_creation_can_be_turned_off(plugin_env, tmp_path):
@@ -186,7 +210,7 @@ def test_function_creation_can_be_turned_off(plugin_env, tmp_path):
     bn.queue_response("open_filename", _module_pat(tmp_path))
     result = plugin_env.cmd_apply(bv).outcome
     assert [r.address for r in result.applied] == [WRAPPER_AT]
-    assert [(d.address, d.name) for d in result.plan.dropped] == [(WRAPPER_AT + 8, "_wrapper_tail")]
+    assert [(d.address, d.name) for d in result.plan.dropped] == [(TAIL_AT, "_wrapper_tail")]
 
 
 def test_current_function_on_an_import_explains_why_nothing_happened(plugin_env, pat_file):
@@ -566,11 +590,11 @@ def test_dropped_names_with_function_creation_on_explain_the_real_reason(plugin_
     path = _module_pat(tmp_path)
     bv = build_view()
     executable = bv.is_offset_executable
-    bv.is_offset_executable = lambda address: address != WRAPPER_AT + 8 and executable(address)
+    bv.is_offset_executable = lambda address: address != TAIL_AT and executable(address)
     bn.queue_response("open_filename", path)
     result = plugin_env.cmd_apply(bv).outcome
     assert [r.address for r in result.applied] == [WRAPPER_AT]
-    assert [(d.address, d.name) for d in result.plan.dropped] == [(WRAPPER_AT + 8, "_wrapper_tail")]
+    assert [(d.address, d.name) for d in result.plan.dropped] == [(TAIL_AT, "_wrapper_tail")]
     assert result.plan.create_functions is True
     bn.queue_response("open_filename", path)
     result = plugin_env.cmd_apply(bv).outcome  # the second run applies nothing: the hints explain why
@@ -746,3 +770,88 @@ def test_the_current_function_command_asks_about_a_mismatch(plugin_env, tmp_path
     assert [r.new_name for r in result.applied] == ["_my_strlen"]
     (_, markdown, _), = bv.reports
     assert markdown.splitlines()[2].startswith("**Warning: the signatures are for processor ARM")
+
+
+# ---------------------------------------------------------------------------
+# a crafted module with a name at every byte (65,535 names): bounded, cancellable
+# ---------------------------------------------------------------------------
+
+def _hostile_pat(tmp_path):
+    """One generated .pat line (about 0.84 MB, never committed): strlen's first 16 bytes, 65,535 names."""
+    names = " ".join(f":{index:04X} n{index}" for index in range(65_535))
+    path = tmp_path / "hostile.pat"
+    path.write_text(f"{STRLEN[:16].hex().upper()}{'..' * 16} 00 0000 00010000 {names}\n---\n", encoding="ascii")
+    assert path.stat().st_size > 800_000
+    return str(path)
+
+
+def test_a_hostile_module_creates_a_bounded_number_of_functions(plugin_env, tmp_path):
+    bn.UI_ENABLED = True
+    bv = build_view()
+    existing = list(bv.functions)
+    before = len(bv.functions)
+    bn.queue_response("open_filename", _hostile_pat(tmp_path))
+    task = plugin_env.cmd_apply(bv)  # default settings: 50% confidence, module names, function creation
+    result = task.outcome
+    assert task.error is None and not result.cancelled
+    created = len(bv.functions) - before
+    assert 0 < created <= planner.MAX_CREATED_FUNCTIONS and created == result.plan.created
+    assert created <= 2 * planner.MAX_MODULE_NAMES_PER_MATCH  # strlen's code matched twice (strlen and main)
+    assert result.plan.over_limit >= 2 * (65_535 - 1 - planner.MAX_MODULE_NAMES_PER_MATCH)
+    # no created function starts inside an instruction of a function that existed before
+    new_starts = set(_names(bv)) - {func.start for func in existing}
+    assert len(new_starts) == created
+    for func in existing:
+        for start in new_starts:
+            assert func.get_instruction_containing_address(start) in (None, start), (func, hex(start))
+    inside = {WRAPPER_AT + 2, WRAPPER_AT + 8, COPY_AT + 42}  # in the wrapper's 2- and 5-byte and copy's 6-byte ones
+    assert not inside & new_starts and inside <= {item.address for item in result.plan.dropped}
+    assert {WRAPPER_AT + 3, TAIL_AT, COPY_AT + 1} <= new_starts  # boundaries, and an instruction copy does not know
+    (_, markdown, plain), = bv.reports
+    for text in (markdown, plain):
+        assert f"**Limits:** {result.plan.over_limit} module name(s) were not planned" in text
+        assert len(text) <= 16 * 1024 * 1024
+    assert plugin_env.cmd_remove(bv).outcome.functions == created  # and every created function can be removed
+    assert len(bv.functions) == before
+
+
+def test_cancelling_while_planning_changes_nothing(plugin_env, tmp_path, monkeypatch):
+    bv = build_view()
+    before = _names(bv)
+    planning = []
+    real = runner.plan_renames
+    monkeypatch.setattr(runner, "plan_renames", lambda *args, **kwargs: planning.append(1) or real(*args, **kwargs))
+    result = runner.run(bv, [_hostile_pat(tmp_path)], runner.Options(), should_cancel=lambda: bool(planning))
+    assert result.cancelled and result.applied == [] and planning == [1]
+    assert result.plan.renames == [] and bv.transactions == 0 and _names(bv) == before
+    assert any("cancelled while planning" in line for _, line, _ in bn.LOG)
+
+
+def test_cancelling_while_applying_reverts_the_run(plugin_env, tmp_path, monkeypatch):
+    bv = build_view()
+    before = (_names(bv), dict(bv.metadata))
+    applying = []
+    real = adapter.apply_plan
+    monkeypatch.setattr(adapter, "apply_plan", lambda *args, **kwargs: applying.append(1) or real(*args, **kwargs))
+    result = runner.run(bv, [_hostile_pat(tmp_path)], runner.Options(), should_cancel=lambda: bool(applying))
+    assert result.cancelled and result.applied == [] and applying == [1]
+    assert bv.transactions == 1 and bv.rollbacks == 1
+    assert (_names(bv), dict(bv.metadata)) == before
+    assert any("every change of this run was reverted" in line for _, line, _ in bn.LOG)
+
+
+def test_a_cancelled_apply_reports_that_nothing_was_changed(plugin_env, tmp_path, monkeypatch):
+    bn.UI_ENABLED = True
+    bv = build_view()
+    before = _names(bv)
+    real = adapter.apply_plan
+
+    def cancel_inside(*args, **kwargs):
+        kwargs["should_cancel"] = lambda: True  # the user cancels once applying has started
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(adapter, "apply_plan", cancel_inside)
+    bn.queue_response("open_filename", _hostile_pat(tmp_path))
+    task = plugin_env.cmd_apply(bv)
+    assert task.outcome.cancelled and bv.reports == [] and _names(bv) == before
+    assert bn.MESSAGES[-1][1] == "Apply hostile.pat: cancelled. Nothing was changed."

@@ -9,7 +9,15 @@ from typing import Iterable, List, Optional, Sequence, Tuple
 from .arch import arch_name
 from .constants import APP_TYPES, FEATURES, FILE_TYPES, OS_TYPES, describe_flags
 from .loader import SignatureSet
-from .planner import CollisionNote, Plan, PlannedRename
+from .planner import (
+    MAX_CREATED_FUNCTIONS,
+    MAX_DROPPED,
+    MAX_MODULE_NAMES_PER_MATCH,
+    MAX_MODULE_PROPOSALS,
+    CollisionNote,
+    Plan,
+    PlannedRename,
+)
 from .sig_model import iter_modules
 
 __all__ = [
@@ -27,15 +35,22 @@ __all__ = [
     "names_source",
     "dropped_names_reason",
     "nothing_applied_hints",
+    "limits_hint",
     "apply_report",
     "info_report",
     "MAX_REPORT_ROWS",
+    "MAX_NAME_SHOWN",
+    "MAX_TABLE_CHARS",
 ]
 
 #: Every comment line written by the plugin starts with this marker.
 COMMENT_PREFIX = "[FLIRT]"
 #: Longest table in a report.
 MAX_REPORT_ROWS = 2000
+#: Characters of one name (or file name) shown in a report cell, collision comment or tag.
+MAX_NAME_SHOWN = 256
+#: Characters of the row lines of one report table; the rest of the rows are counted, not shown.
+MAX_TABLE_CHARS = 2 * 1024 * 1024
 #: Candidate names shown in one report cell (the rest are counted).
 _CANDIDATES_SHOWN = 12
 
@@ -92,8 +107,18 @@ def rename_comment(rename: PlannedRename, source: str) -> str:
     return f"{COMMENT_PREFIX} {rename_tag(rename, source)}"
 
 
+def _clip(text: object, limit: int = MAX_NAME_SHOWN) -> str:
+    """``text``, cut to ``limit`` characters and marked as such when longer.
+
+    Cut before :func:`escape_markdown`, never after: cutting an escaped text
+    could leave a lone backslash that escapes the next character.
+    """
+    text = str(text)
+    return text if len(text) <= limit else f"{text[:limit]}... ({len(text)} characters)"
+
+
 def _name_list(candidates: Sequence[str], limit: int) -> str:
-    names = list(candidates[:limit])
+    names = [_clip(name) for name in candidates[:limit]]
     if len(candidates) > limit:
         names.append(f"... {len(candidates) - limit} more")
     return ", ".join(names)
@@ -180,13 +205,17 @@ def merge_comment(existing: str, line: str) -> str:
 
 
 def _table(header: Sequence[str], rows: Iterable[Sequence[str]], total: int) -> List[str]:
+    """A Markdown table of at most MAX_REPORT_ROWS rows and about MAX_TABLE_CHARS characters of rows."""
     lines = ["| " + " | ".join(header) + " |", "|" + "|".join("---" for _ in header) + "|"]
+    size = 0
     for count, row in enumerate(rows):
-        if count >= MAX_REPORT_ROWS:
+        if count >= MAX_REPORT_ROWS or size > MAX_TABLE_CHARS:
             lines.append("")
-            lines.append(f"... {total - MAX_REPORT_ROWS} more row(s) not shown")
+            lines.append(f"... {total - count} more row(s) not shown")
             break
-        lines.append("| " + " | ".join(row) + " |")
+        line = "| " + " | ".join(row) + " |"
+        size += len(line)
+        lines.append(line)
     return lines
 
 
@@ -209,7 +238,7 @@ def dropped_names_reason(plan: Plan, *, create_functions: Optional[bool] = None,
     """
     if plan.create_functions:
         return ("No function could be created at their addresses: the address is not executable code of this "
-                "binary, or it holds an import or external symbol.")
+                "binary, lies inside an instruction of an existing function, or holds an import or external symbol.")
     if single_function:
         return ("\"Apply signature file to current function\" changes only the selected function; use \"Apply "
                 "signature file...\" to name and create the functions at these addresses.")
@@ -268,9 +297,26 @@ def nothing_applied_hints(
         hints.append(f"{plan.unchanged} function(s) already carry the name from the signatures.")
     if plan.dropped:
         reason = dropped_names_reason(plan, create_functions=create_functions, single_function=single_function)
-        hints.append(f"{len(plan.dropped)} module name(s) were not applied (see \"Module names without a "
-                     f"function\"). {reason}")
+        hints.append(f"{len(plan.dropped) + plan.dropped_over_limit} module name(s) were not applied (see \"Module "
+                     f"names without a function\"). {reason}")
     return hints
+
+
+def limits_hint(plan: Plan) -> Optional[str]:
+    """Why module names of the signature file were left out of ``plan`` (Markdown), or ``None`` if none were."""
+    parts: List[str] = []
+    if plan.over_limit:
+        parts.append(
+            f"{plan.over_limit} module name(s) were not planned: the signature file defines more names than FLIRT "
+            f"Loader applies in one run (at most {MAX_MODULE_NAMES_PER_MATCH} names per matched module, "
+            f"{MAX_MODULE_PROPOSALS} per run and {MAX_CREATED_FUNCTIONS} new functions per run)."
+        )
+    if plan.dropped_over_limit:
+        parts.append(
+            f"{plan.dropped_over_limit} more module name(s) without a function are not listed (at most "
+            f"{MAX_DROPPED} are)."
+        )
+    return " ".join(parts) if parts else None
 
 
 def apply_report(
@@ -323,8 +369,11 @@ def apply_report(
         f"- matches below the confidence threshold: {plan.below_threshold}",
     ]
     if plan.dropped:
-        lines.append(f"- module names without a function (not applied): {len(plan.dropped)}")
+        lines.append(f"- module names without a function (not applied): {len(plan.dropped) + plan.dropped_over_limit}")
     lines.append("")
+    limits = limits_hint(plan)
+    if limits:
+        lines += [f"**Limits:** {limits}", ""]
     lines += _bullets("Notes", notes)
     lines += _bullets("Warnings", warnings)
     if not applied and not cancelled:
@@ -339,8 +388,8 @@ def apply_report(
             ("File", "Processor", "Modules", "Functions matched", "Names applied" if not preview else "Names",
              "Status"),
             (
-                (escape_markdown(row.file), escape_markdown(row.processor) or "-", str(row.modules), str(row.matched),
-                 str(row.applied), escape_markdown(row.status))
+                (escape_markdown(_clip(row.file)), escape_markdown(row.processor) or "-", str(row.modules),
+                 str(row.matched), str(row.applied), escape_markdown(_clip(row.status)))
                 for row in files
             ),
             len(files),
@@ -349,7 +398,7 @@ def apply_report(
     several = len(files) > 1
 
     def file_of(item_source: str) -> Tuple[str, ...]:
-        return (escape_markdown(item_source or source),) if several else ()
+        return (escape_markdown(_clip(item_source or source)),) if several else ()
 
     if applied:
         lines += ["## Names that would be applied" if preview else "## Applied names", ""]
@@ -358,8 +407,8 @@ def apply_report(
             (
                 (
                     address_cell(item.address, links),
-                    escape_markdown(item.old_name),
-                    escape_markdown(item.new_name),
+                    escape_markdown(_clip(item.old_name)),
+                    escape_markdown(_clip(item.new_name)),
                     _percent(item.confidence),
                     ("module name" if item.via_module else "signature match")
                     + (" (new function)" if item.create_function else ""),
@@ -379,7 +428,7 @@ def apply_report(
             (
                 (
                     address_cell(note.address, links),
-                    escape_markdown(note.current_name),
+                    escape_markdown(_clip(note.current_name)),
                     escape_markdown(_name_list(note.candidates, _CANDIDATES_SHOWN)),
                     _percent(note.confidence),
                     note.reason,
@@ -396,7 +445,7 @@ def apply_report(
             (
                 (
                     address_cell(item.address, links),
-                    escape_markdown(item.current_name),
+                    escape_markdown(_clip(item.current_name)),
                     escape_markdown(_name_list(item.candidates, _CANDIDATES_SHOWN)),
                     _percent(item.confidence),
                 ) + file_of(item.source)
@@ -412,8 +461,8 @@ def apply_report(
             (
                 (
                     address_cell(item.address, links),
-                    escape_markdown(item.current_name),
-                    escape_markdown(item.proposed_name),
+                    escape_markdown(_clip(item.current_name)),
+                    escape_markdown(_clip(item.proposed_name)),
                     _percent(item.confidence),
                 ) + file_of(item.source)
                 for item in plan.kept
@@ -430,12 +479,12 @@ def apply_report(
             (
                 (
                     address_cell(item.address, links),
-                    escape_markdown(item.name),
+                    escape_markdown(_clip(item.name)),
                     address_cell(item.source_address, links),
                 ) + file_of(item.source)
                 for item in plan.dropped
             ),
-            len(plan.dropped),
+            len(plan.dropped) + plan.dropped_over_limit,
         )
         lines.append("")
     return "\n".join(lines)
@@ -498,7 +547,7 @@ def info_report(signatures: SignatureSet) -> str:
     lines += [f"## Names ({total})", ""]
     lines += _table(
         ("Name", "Offset", "Module length", "CRC bytes", "Notes"),
-        ((escape_markdown(name), offset, length, crc, notes) for name, offset, length, crc, notes in names),
+        ((escape_markdown(_clip(name)), offset, length, crc, notes) for name, offset, length, crc, notes in names),
         total,
     )
     lines.append("")

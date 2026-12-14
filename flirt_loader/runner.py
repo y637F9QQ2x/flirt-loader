@@ -348,9 +348,18 @@ def run(
             apply_module_names=allow_module_names,
             create_functions=options.create_functions and allow_module_names,
             state_at=lambda address: adapter.state_at(bv, address),
+            should_cancel=cancelled,
         )
 
+    def planning_cancelled(plan: Plan) -> bool:
+        if plan.cancelled:
+            adapter.log("info", "cancelled while planning the names; no names applied")
+            result.cancelled = True
+        return plan.cancelled
+
     plan = make_plan()
+    if planning_cancelled(plan):
+        return result
     result.passes = 1
     if options.verify_references:
         overlay: Dict[int, str] = {}
@@ -385,6 +394,8 @@ def run(
                     else:
                         scan.matches.pop(address, None)
             plan = make_plan()
+            if planning_cancelled(plan):
+                return result
             result.passes += 1
         if result.passes > 1:
             result.notes.append(
@@ -409,7 +420,12 @@ def run(
         add_tags=options.add_tags,
         demangle=options.demangle_names,
         apply_types=options.apply_prototypes,
+        should_cancel=cancelled,
     )
+    if outcome.cancelled:  # Binary Ninja reverted the whole run (one undo transaction)
+        adapter.log("info", "cancelled while applying the names; every change of this run was reverted")
+        result.cancelled = True
+        return result
     result.applied = outcome.applied
     result.failures = outcome.failures
     result.warnings += outcome.warnings + [f"could not apply {failure}" for failure in outcome.failures[:20]]

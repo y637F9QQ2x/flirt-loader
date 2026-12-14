@@ -78,6 +78,8 @@ MAX_RECORDS = 2_000_000
 RECORDS_PER_CHUNK = 50_000
 #: "Remove applied names and comments" reports its progress (and can be cancelled) every this many records.
 REMOVE_PROGRESS_INTERVAL = 1000
+#: Applying a plan polls for cancellation every this many names and collision notes.
+APPLY_CANCEL_INTERVAL = 256
 #: Warning of a run whose undo records are not stored because a newer version wrote the existing ones.
 NEWER_RECORDS_WARNING = (
     "the undo records in this view were written by a newer FLIRT Loader; the names of this run are not recorded "
@@ -173,7 +175,11 @@ def state_at(bv: Any, address: int) -> Optional[FunctionState]:
     """State of an address where a function may be created, or ``None`` when that is not possible.
 
     The address must hold executable code of the view and must not be an
-    import; an existing symbol there provides the current name.
+    import; an existing symbol there provides the current name.  It must not
+    fall inside an instruction of an existing function: a function started
+    there would decode from the middle of that instruction.  An address on an
+    instruction boundary, or one whose containing instruction a function does
+    not know, is allowed.  Any error while asking the view gives ``None``.
     """
     try:
         func = bv.get_function_at(address)
@@ -181,6 +187,10 @@ def state_at(bv: Any, address: int) -> Optional[FunctionState]:
             return function_state(func) if is_eligible(func) else None
         if not bv.is_valid_offset(address) or not bv.is_offset_executable(address):
             return None
+        for other in list(bv.get_functions_containing(address) or ()):
+            site = other.get_instruction_containing_address(address)
+            if site is not None and site != address:
+                return None  # mid-instruction of an existing function
         symbol = bv.get_symbol_at(address)
     except Exception:
         return None
@@ -568,6 +578,12 @@ class ApplyOutcome:
     typed: int = 0
     failures: List[str] = field(default_factory=list)
     warnings: List[str] = field(default_factory=list)
+    #: the run was cancelled part-way and every change it made was reverted
+    cancelled: bool = False
+
+
+class _ApplyCancelled(Exception):
+    """Raised inside :func:`apply_plan`'s undo transaction so Binary Ninja reverts the whole run."""
 
 
 def _empty_records() -> Dict[str, Any]:
@@ -785,6 +801,7 @@ def apply_plan(
     add_tags: bool = True,
     demangle: bool = True,
     apply_types: bool = False,
+    should_cancel: Optional[Callable[[], bool]] = None,
 ) -> ApplyOutcome:
     """Define the planned names (one undo step) and record how to revert them.
 
@@ -793,12 +810,45 @@ def apply_plan(
     renames with ``create_function`` create the function first.  When the
     view holds undo records of a newer version, they are left untouched and
     this run's names are not recorded (with a warning).
+
+    ``should_cancel`` is polled before the first name and then every
+    :data:`APPLY_CANCEL_INTERVAL` names and collision notes.  When it returns
+    true, the undo transaction is reverted (nothing of this run stays) and an
+    outcome with ``cancelled`` set and nothing applied is returned.
     """
+    try:
+        return _apply_plan(bv, plan, source=source, add_comments=add_comments, add_tags=add_tags,
+                           demangle=demangle, apply_types=apply_types, should_cancel=should_cancel)
+    except _ApplyCancelled:
+        return ApplyOutcome(cancelled=True)
+
+
+def _apply_plan(
+    bv: Any,
+    plan: Plan,
+    *,
+    source: str,
+    add_comments: bool,
+    add_tags: bool,
+    demangle: bool,
+    apply_types: bool,
+    should_cancel: Optional[Callable[[], bool]],
+) -> ApplyOutcome:
     outcome = ApplyOutcome()
     newer = _records_are_newer(bv)
     records = load_records(bv)
+    steps = 0
+
+    def poll() -> None:
+        # outside every per-item try/except: the exception must leave the transaction to revert it
+        nonlocal steps
+        if should_cancel is not None and steps % max(1, APPLY_CANCEL_INTERVAL) == 0 and should_cancel():
+            raise _ApplyCancelled()
+        steps += 1
+
     with bv.undoable_transaction():
         for rename in plan.renames:
+            poll()
             try:
                 created = False
                 func = bv.get_function_at(rename.address)
@@ -841,6 +891,7 @@ def apply_plan(
                 outcome.failures.append(f"0x{rename.address:x} ({rename.new_name}): {exc}")
         if add_comments or add_tags:
             for note in plan.collisions:
+                poll()
                 try:
                     func = bv.get_function_at(note.address)
                     if func is None:

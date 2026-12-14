@@ -23,6 +23,14 @@ from flirt_loader.core.loader import load_signatures
 from flirt_loader.core.matcher import Matcher
 from flirt_loader.core.pat_parser import parse_pat
 from flirt_loader.core.pat_writer import format_pat
+from flirt_loader.core.planner import (
+    MAX_CREATED_FUNCTIONS,
+    MAX_DROPPED,
+    MAX_MODULE_NAMES_PER_MATCH,
+    FunctionState,
+    plan_renames,
+)
+from flirt_loader.core.report import apply_report, info_report
 from flirt_loader.core.sig_model import SigFile, iter_nodes
 from flirt_loader.core.sig_parser import SigLimits, parse_sig
 from flirt_loader.core.sig_writer import write_sig
@@ -206,3 +214,65 @@ def test_fuzz_loader():
             continue
         signatures.matcher.match(bytes(rng.randrange(256) for _ in range(64)))
         assert signatures.kind in ("sig", "pat")
+
+
+def _random_module_line(rng: random.Random):
+    """A .pat line with random leading bytes, module length and public names (up to 65,535 of them)."""
+    roll = rng.random()
+    if roll < 0.002:
+        count = rng.randrange(1, 65_536)
+    elif roll < 0.02:
+        count = rng.randrange(1, 5000)
+    else:
+        count = rng.randrange(1, 100)
+    length = rng.choice([1, 2, 0x20, 0x100, 0x10000, 0xFFFF_FFFF, rng.randrange(1, 1 << 32)])
+    lead = bytes(rng.randrange(256) for _ in range(32))
+    fixed = rng.randrange(1, 33)
+    pattern = "".join(f"{value:02X}" if index < fixed else ".." for index, value in enumerate(lead))
+    shape = rng.randrange(3)
+    if shape == 0:  # a name at every offset
+        offsets = range(count)
+    elif shape == 1:  # small random offsets
+        offsets = [rng.randrange(0, 0x2000) for _ in range(count)]
+    else:  # anywhere
+        offsets = [rng.randrange(0, 1 << 32) for _ in range(count)]
+    names = " ".join(f":{offset:04X} {rng.choice('_?n')}{index}" for index, offset in enumerate(offsets))
+    return f"{pattern} 00 0000 {length:04X} {names}\n---\n", lead
+
+
+def test_fuzz_planning_of_hostile_module_names():
+    """Random modules with up to 65,535 names, matched several times: planning stays within its limits."""
+    rng = random.Random(SEED)
+    planned = limited = 0
+    for iteration in range(2000):
+        text, lead = _random_module_line(rng)
+        try:
+            signatures = load_signatures(text.encode("ascii"), source="fuzz.pat")
+        except ParseError:
+            continue
+        spacing = rng.choice([1, 0x10, 0x100, 0x10000])
+        many = rng.random() < 0.02  # sometimes enough matches to reach the per-run limits
+        functions = rng.randrange(40, 80) if many else rng.randrange(1, 8)
+        addresses = [0x400000 + spacing * index for index in range(functions)]
+        found = signatures.matcher.match(lead + bytes(rng.randrange(256) for _ in range(16)))
+        matches = {address: found for address in addresses} if found else {}
+        states = {address: FunctionState(address, f"sub_{address:x}", True) for address in addresses}
+        lookups = {}
+
+        def permissive(address):
+            lookups[address] = lookups.get(address, 0) + 1
+            return None if address % 7 == 0 else FunctionState(address, f"sub_{address:x}", True)
+
+        plan = plan_renames(states, matches, min_confidence=rng.choice([0.0, 0.5]), create_functions=True,
+                            state_at=permissive)
+        planned += bool(matches)
+        limited += plan.over_limit > 0
+        assert plan.created <= MAX_CREATED_FUNCTIONS and not plan.cancelled
+        assert all(count == 1 for count in lookups.values())
+        assert len(plan.renames) <= len(matches) * (MAX_MODULE_NAMES_PER_MATCH + 1)
+        assert len(plan.dropped) <= MAX_DROPPED
+        if iteration % 8 == 0 or many:
+            markdown = apply_report("fuzz.pat", plan, plan.renames, scanned=len(addresses), preview=True)
+            assert len(markdown) <= 16 * 1024 * 1024
+            assert len(info_report(signatures)) <= 16 * 1024 * 1024
+    assert planned > 1000 and limited > 0
