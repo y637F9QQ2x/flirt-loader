@@ -24,10 +24,10 @@ from __future__ import annotations
 import itertools
 import re
 from dataclasses import dataclass, field
-from typing import Iterator, List, NamedTuple, Optional, Tuple
+from typing import Callable, Iterator, List, NamedTuple, Optional, Tuple
 
 from .constants import MAX_CRC_LENGTH, PATTERN_LENGTH
-from .errors import ParseError
+from .errors import ParseError, poll_cancel
 from .names import MAX_NAME_LENGTH, has_control_characters
 from .patterns import fixed_count, normalize_pattern, parse_hex_pattern
 
@@ -262,6 +262,7 @@ def parse_pat(
     errors: Optional[List[str]] = None,
     require_terminator: bool = False,
     max_entries: int = MAX_PAT_ENTRIES,
+    should_cancel: Optional[Callable[[], bool]] = None,
 ) -> List[PatternEntry]:
     """Parse the text of a ``.pat`` file.
 
@@ -271,7 +272,8 @@ def parse_pat(
     stops at the ``---`` terminator; a missing terminator is accepted unless
     ``require_terminator`` is set.  Size limits (file length, number of
     patterns, names in the file) always raise; a line longer than
-    :data:`MAX_PAT_LINE_LENGTH` characters is a malformed line.
+    :data:`MAX_PAT_LINE_LENGTH` characters is a malformed line.  ``should_cancel()`` is polled every few
+    thousand lines (raises :class:`~.errors.Cancelled`).
     """
     if not isinstance(text, str):
         raise TypeError(f"parse_pat needs str, not {type(text).__name__}")
@@ -281,6 +283,7 @@ def parse_pat(
     terminated = False
     names = 0
     for number, (start, end) in enumerate(_line_spans(text), 1):
+        poll_cancel(should_cancel, number - 1)
         if end - start > MAX_PAT_LINE_LENGTH:
             problem = f"line longer than {MAX_PAT_LINE_LENGTH} characters"  # not even sliced out
         else:

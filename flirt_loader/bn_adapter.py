@@ -7,13 +7,17 @@ matching and decision making are done by the pure ``core`` package.
 from __future__ import annotations
 
 import bisect
+import contextlib
+import threading
+import time
 from dataclasses import dataclass, field
-from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Set, Tuple
+from typing import Any, Callable, Dict, Iterable, Iterator, List, Mapping, Optional, Sequence, Set, Tuple
 
 import binaryninja
 from binaryninja import Symbol, SymbolType
 
 from .core.compat import ViewFacts
+from .core.errors import Cancelled
 from .core.loader import SignatureSet
 from .core.matcher import FunctionExtent, MatchResult, RefTarget
 from .core.names import is_default_name
@@ -107,6 +111,14 @@ _GENERATED_SYMBOL_TYPES = frozenset({SymbolType.DataSymbol, SymbolType.LocalLabe
 _REL32_ARCHITECTURES = frozenset({"x86", "x86_64"})
 # Analysis states in which functions are still being created.
 _BUSY_STATES = ("DiscoveryState", "DisassembleState", "AnalyzeState", "ExtendedAnalyzeState")
+#: Seconds between two checks of the analysis state (and of cancellation) while waiting for the analysis.
+ANALYSIS_POLL_SECONDS = 0.25
+#: Seconds between two checks of cancellation while another FLIRT task of the view updates its undo records.
+RECORDS_LOCK_POLL_SECONDS = 0.25
+# One lock per view (by session id) around every read-modify-write of the undo records: two tasks on one view
+# (Apply and Remove, or two Applies) would otherwise each write back their own copy and lose the other's.
+_RECORD_LOCKS: Dict[Any, threading.Lock] = {}
+_RECORD_LOCKS_GUARD = threading.Lock()
 
 
 def log(level: str, message: str) -> None:
@@ -216,10 +228,15 @@ def entry_functions(bv: Any) -> List[Any]:
     return found
 
 
-def wait_for_analysis(bv: Any, on_wait: Optional[Callable[[], None]] = None) -> Optional[str]:
+def wait_for_analysis(
+    bv: Any, on_wait: Optional[Callable[[], None]] = None, should_cancel: Optional[Callable[[], bool]] = None
+) -> Optional[str]:
     """Wait while the analysis is still creating functions; returns a note for the report, if any.
 
-    ``on_wait`` is called just before waiting (for a progress message).
+    ``on_wait`` is called just before waiting (for a progress message).  With
+    ``should_cancel``, the analysis state is polled instead of blocking in
+    ``update_analysis_and_wait``, and the wait ends as soon as
+    ``should_cancel()`` returns true (the caller checks it again).
     """
     progress = _attempt(lambda: bv.analysis_progress)
     state = getattr(progress, "state", None)
@@ -235,8 +252,16 @@ def wait_for_analysis(bv: Any, on_wait: Optional[Callable[[], None]] = None) -> 
         )
     if on_wait is not None:
         on_wait()
+    busy = tuple(getattr(names, name) for name in _BUSY_STATES)
     try:
-        bv.update_analysis_and_wait()
+        if should_cancel is None:
+            bv.update_analysis_and_wait()
+        else:
+            bv.update_analysis()
+            while getattr(_attempt(lambda: bv.analysis_progress), "state", None) in busy:
+                if should_cancel():
+                    return "Stopped waiting for Binary Ninja's analysis because the task was cancelled."
+                time.sleep(ANALYSIS_POLL_SECONDS)
     except Exception as exc:
         return f"Binary Ninja's analysis was still running ({exc}); some functions may not have been matched."
     return "Waited for Binary Ninja's analysis to finish before matching."
@@ -466,10 +491,17 @@ def scan_functions(
                     return resolve(offset)
 
             extent = function_extent(func, starts)
-            found, truncated = matcher.match_detailed(data, ref_resolver=resolver, extent=extent)
+            found, truncated = matcher.match_detailed(
+                data, ref_resolver=resolver, extent=extent, should_cancel=should_cancel
+            )
             if truncated and len(data) == initial < full:
                 data = read_function_bytes(bv, state.address, full)
-                found = matcher.match(data, ref_resolver=resolver, extent=extent)
+                found = matcher.match_detailed(
+                    data, ref_resolver=resolver, extent=extent, should_cancel=should_cancel
+                ).results
+        except Cancelled:
+            result.cancelled = True
+            break
         except Exception as exc:
             result.failed += 1
             log("debug", f"could not match a function: {exc}")
@@ -788,6 +820,36 @@ def _remove_records(bv: Any) -> None:
     _remove_base(bv, LEGACY_METADATA_KEY)
 
 
+def _records_key(bv: Any) -> Any:
+    session = _attempt(lambda: bv.file.session_id)
+    if isinstance(session, int) and not isinstance(session, bool):
+        return "session", session
+    return "view", id(bv)
+
+
+@contextlib.contextmanager
+def _records_lock(bv: Any, should_cancel: Optional[Callable[[], bool]] = None) -> Iterator[None]:
+    """Hold the undo-record lock of ``bv``; while waiting for it, ``should_cancel()`` is polled."""
+    with _RECORD_LOCKS_GUARD:
+        lock = _RECORD_LOCKS.setdefault(_records_key(bv), threading.Lock())
+    while not lock.acquire(timeout=RECORDS_LOCK_POLL_SECONDS):
+        if should_cancel is not None and should_cancel():
+            raise _ApplyCancelled()
+    try:
+        yield
+    finally:
+        lock.release()
+
+
+def _source_platform(bv: Any, rename: PlannedRename) -> Any:
+    """Platform of the function whose match planned ``rename``; None (the view's platform) when unknown."""
+    source_address = getattr(rename, "source_address", None)
+    if source_address is None:
+        return None
+    func = _attempt(lambda: bv.get_function_at(source_address))
+    return _attempt(lambda: func.platform) if func is not None else None
+
+
 def _set_comment(func: Any, line: str) -> None:
     func.comment = merge_comment(func.comment or "", line)
 
@@ -817,8 +879,9 @@ def apply_plan(
     outcome with ``cancelled`` set and nothing applied is returned.
     """
     try:
-        return _apply_plan(bv, plan, source=source, add_comments=add_comments, add_tags=add_tags,
-                           demangle=demangle, apply_types=apply_types, should_cancel=should_cancel)
+        with _records_lock(bv, should_cancel):
+            return _apply_plan(bv, plan, source=source, add_comments=add_comments, add_tags=add_tags,
+                               demangle=demangle, apply_types=apply_types, should_cancel=should_cancel)
     except _ApplyCancelled:
         return ApplyOutcome(cancelled=True)
 
@@ -853,7 +916,8 @@ def _apply_plan(
                 created = False
                 func = bv.get_function_at(rename.address)
                 if func is None and rename.create_function:
-                    func = bv.create_user_function(rename.address)
+                    # the matched function's platform (Thumb code in an ARM view), else the view's default
+                    func = bv.create_user_function(rename.address, _source_platform(bv, rename))
                     if func is None:
                         raise RuntimeError("Binary Ninja could not create a function there")
                     created = True
@@ -937,6 +1001,14 @@ def _symbol_names(symbol: Any) -> Set[str]:
 
 def remove_applied_detailed(
     bv: Any, source: Optional[str] = None, *, progress: Optional[Callable[[int, int], None]] = None
+) -> RemoveOutcome:
+    """Undo the names, comments, tags and functions this plugin applied (see :func:`_remove_applied`)."""
+    with _records_lock(bv):
+        return _remove_applied(bv, source, progress)
+
+
+def _remove_applied(
+    bv: Any, source: Optional[str], progress: Optional[Callable[[int, int], None]]
 ) -> RemoveOutcome:
     """Undo the names, comments, tags and functions this plugin applied (only those of ``source`` if given).
 

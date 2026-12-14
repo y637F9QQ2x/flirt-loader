@@ -24,7 +24,7 @@ from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Set, 
 from . import bn_adapter as adapter
 from .core.arch import ida_arch_for
 from .core.compat import check_compatibility
-from .core.errors import ParseError
+from .core.errors import Cancelled, ParseError
 from .core.loader import SignatureSet, load_signatures
 from .core.matcher import MatchResult
 from .core.planner import Plan, PlannedRename, merge_file_matches, plan_renames
@@ -130,9 +130,13 @@ class RunResult:
         return rows
 
 
-def load_signature_file(path: str) -> SignatureSet:
-    """Read (size-capped) and parse a ``.sig`` or ``.pat`` file."""
-    return load_signatures(read_file_capped(path), source=os.path.basename(path))
+def load_signature_file(path: str, *, should_cancel: Optional[Callable[[], bool]] = None) -> SignatureSet:
+    """Read (size-capped) and parse a ``.sig`` or ``.pat`` file.
+
+    ``should_cancel()`` is polled while parsing; when it returns true,
+    :class:`~.core.errors.Cancelled` is raised.
+    """
+    return load_signatures(read_file_capped(path), source=os.path.basename(path), should_cancel=should_cancel)
 
 
 def _by_name(name: str) -> Tuple[str, str]:
@@ -248,7 +252,10 @@ def run(
         result.files.append(item)
         report(f"reading {item.source}")
         try:
-            item.signatures = load_signature_file(path)
+            item.signatures = load_signature_file(path, should_cancel=cancelled)
+        except Cancelled:
+            result.cancelled = True
+            return result
         except (OSError, ParseError) as exc:
             if len(paths) == 1:
                 raise
@@ -283,9 +290,12 @@ def run(
         return result
 
     if wait_for_analysis and not single_function:
-        note = adapter.wait_for_analysis(bv, lambda: report("waiting for the analysis to finish"))
+        note = adapter.wait_for_analysis(bv, lambda: report("waiting for the analysis to finish"), cancelled)
         if note:
             result.notes.append(note)
+        if cancelled():
+            result.cancelled = True
+            return result
     requested = list(bv.functions if functions is None else functions)
     if single_function:
         states = adapter.collect_states(bv, requested)

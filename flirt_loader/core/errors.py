@@ -9,9 +9,12 @@ represented in the requested format.
 
 from __future__ import annotations
 
-from typing import Optional
+from typing import Callable, Optional
 
-__all__ = ["FlirtError", "ParseError", "EncodeError"]
+__all__ = ["FlirtError", "ParseError", "EncodeError", "Cancelled", "CANCEL_POLL_INTERVAL", "poll_cancel"]
+
+#: Loop iterations (lines, nodes, modules, candidates) between two ``should_cancel()`` polls.
+CANCEL_POLL_INTERVAL = 4096
 
 
 class FlirtError(Exception):
@@ -40,3 +43,16 @@ class ParseError(FlirtError, ValueError):
 
 class EncodeError(FlirtError, ValueError):
     """A model that cannot be written in the requested format."""
+
+
+class Cancelled(FlirtError):
+    """Long work (loading or matching) stopped because the caller's ``should_cancel()`` returned true."""
+
+
+def poll_cancel(should_cancel: Optional[Callable[[], bool]], count: int) -> None:
+    """Raise :class:`Cancelled` when ``count`` (> 0) is a multiple of the poll interval and ``should_cancel()`` is true.
+
+    Short work never polls, so it calls ``should_cancel`` exactly as often as without this check.
+    """
+    if should_cancel is not None and count > 0 and count % CANCEL_POLL_INTERVAL == 0 and should_cancel():
+        raise Cancelled("cancelled")

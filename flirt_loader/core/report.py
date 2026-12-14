@@ -41,6 +41,8 @@ __all__ = [
     "MAX_REPORT_ROWS",
     "MAX_NAME_SHOWN",
     "MAX_TABLE_CHARS",
+    "MAX_REPORT_BULLETS",
+    "MAX_BULLET_CHARS",
 ]
 
 #: Every comment line written by the plugin starts with this marker.
@@ -51,6 +53,10 @@ MAX_REPORT_ROWS = 2000
 MAX_NAME_SHOWN = 256
 #: Characters of the row lines of one report table; the rest of the rows are counted, not shown.
 MAX_TABLE_CHARS = 2 * 1024 * 1024
+#: Items of one bullet list (warnings, notes) shown in a report; the rest are counted.
+MAX_REPORT_BULLETS = 200
+#: Characters of the item lines of one bullet list; the rest of the items are counted, not shown.
+MAX_BULLET_CHARS = 64 * 1024
 #: Candidate names shown in one report cell (the rest are counted).
 _CANDIDATES_SHOWN = 12
 
@@ -220,9 +226,19 @@ def _table(header: Sequence[str], rows: Iterable[Sequence[str]], total: int) -> 
 
 
 def _bullets(title: str, items: Sequence[str], escape: bool = True) -> List[str]:
+    """A bullet list of at most MAX_REPORT_BULLETS items and about MAX_BULLET_CHARS characters."""
     if not items:
         return []
-    return [f"## {title}", ""] + [f"- {escape_markdown(item) if escape else item}" for item in items] + [""]
+    lines = [f"## {title}", ""]
+    size = 0
+    for count, item in enumerate(items):
+        if count >= MAX_REPORT_BULLETS or size > MAX_BULLET_CHARS:
+            lines.append(f"- ... {len(items) - count} more not shown")
+            break
+        line = f"- {escape_markdown(item) if escape else item}"
+        size += len(line)
+        lines.append(line)
+    return lines + [""]
 
 
 _CREATE_FUNCTIONS = "\"Create functions for module names\" (`flirt_loader.createFunctions`)"

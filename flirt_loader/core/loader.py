@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import List, Optional, Union
+from typing import Callable, List, Optional, Union
 
 from .arch import arch_name
 from .constants import Feature
@@ -76,27 +76,37 @@ def decode_text(data: BytesLike) -> str:
         return raw.decode("latin-1")
 
 
-def load_signatures(data: BytesLike, *, source: str = "", limits: Optional[SigLimits] = None) -> SignatureSet:
+def load_signatures(
+    data: BytesLike,
+    *,
+    source: str = "",
+    limits: Optional[SigLimits] = None,
+    should_cancel: Optional[Callable[[], bool]] = None,
+) -> SignatureSet:
     """Detect the format by content (``IDASGN`` magic or text) and parse it.
 
     ``.sig`` files are parsed completely or rejected.  ``.pat`` files are
     parsed leniently: malformed lines are skipped and reported in
     ``warnings``; the file is rejected only if no line is valid.  A file
     too large to hold in memory raises :class:`ParseError` as well.
+    ``should_cancel()`` is polled while parsing and compiling; when it
+    returns true, :class:`~.errors.Cancelled` is raised.
     """
     if not isinstance(data, (bytes, bytearray, memoryview)):
         raise TypeError(f"signature data must be bytes, not {type(data).__name__}")
     try:
-        return _load(bytes(data), source, limits)
+        return _load(bytes(data), source, limits, should_cancel)
     except MemoryError:
         raise ParseError("the signature file is too large to load") from None
 
 
-def _load(raw: bytes, source: str, limits: Optional[SigLimits]) -> SignatureSet:
+def _load(
+    raw: bytes, source: str, limits: Optional[SigLimits], should_cancel: Optional[Callable[[], bool]] = None
+) -> SignatureSet:
     """Parse ``raw`` and compile its matcher (see :func:`load_signatures`)."""
     if is_sig(raw):
-        sig = parse_sig(raw, limits=limits)
-        matcher = Matcher(sig)
+        sig = parse_sig(raw, limits=limits, should_cancel=should_cancel)
+        matcher = Matcher(sig, should_cancel=should_cancel)
         warnings: List[str] = []
         header = sig.header
         assert header is not None
@@ -124,7 +134,7 @@ def _load(raw: bytes, source: str, limits: Optional[SigLimits]) -> SignatureSet:
     if b"\x00" in raw:
         raise ParseError("neither a FLIRT .sig file (no IDASGN magic) nor a text .pat file")
     errors: List[str] = []
-    entries = parse_pat(decode_text(raw), strict=False, errors=errors)
+    entries = parse_pat(decode_text(raw), strict=False, errors=errors, should_cancel=should_cancel)
     if not entries and errors:
         raise ParseError(f"no valid pattern line ({len(errors)} rejected, first: {errors[0]})")
     warnings = []
@@ -134,7 +144,7 @@ def _load(raw: bytes, source: str, limits: Optional[SigLimits]) -> SignatureSet:
         warnings.extend(errors[:MAX_REPORTED_LINE_ERRORS])
     if not entries:
         warnings.append("the pattern file contains no patterns")
-    matcher = Matcher(entries)
+    matcher = Matcher(entries, should_cancel=should_cancel)
     return SignatureSet(
         source=source,
         kind="pat",

@@ -10,6 +10,7 @@ from __future__ import annotations
 import functools
 import json
 import os
+import threading
 import traceback
 from typing import Any, Callable, List, Optional, Sequence, Tuple, Union
 
@@ -26,7 +27,7 @@ from binaryninja import (
 
 from . import bn_adapter as adapter
 from . import runner
-from .core.errors import ParseError
+from .core.errors import Cancelled, ParseError
 from .core.loader import SignatureSet
 from .core.report import apply_report, info_report
 from .runner import Options, RunResult, load_signature_file
@@ -177,9 +178,30 @@ def read_options() -> Options:
     return Options(min_confidence=percent / 100.0, **values)
 
 
+#: Seconds a command waits for the check of the remembered signature folder; an unreachable network share
+#: can block that check for a minute, and the commands ask for files on the UI thread.
+DIRECTORY_CHECK_TIMEOUT = 0.5
+
+
+def _is_directory_soon(path: str, timeout: float = DIRECTORY_CHECK_TIMEOUT) -> bool:
+    """``os.path.isdir(path)`` checked on a worker thread; False when it takes longer than ``timeout`` seconds."""
+    found: List[bool] = []
+
+    def check() -> None:
+        try:
+            found.append(os.path.isdir(path))
+        except Exception:
+            found.append(False)
+
+    worker = threading.Thread(target=check, name=f"{TITLE}: folder check", daemon=True)
+    worker.start()
+    worker.join(timeout)
+    return bool(found and found[0])
+
+
 def _signature_directory() -> str:
     value = _get(DIRECTORY_KEY, "get_string", "")
-    return value if isinstance(value, str) and value and os.path.isdir(value) else ""
+    return value if isinstance(value, str) and value and _is_directory_soon(value) else ""
 
 
 def _remember_directory(path: str) -> None:
@@ -251,7 +273,7 @@ class FlirtTask(BackgroundTaskThread):
     def run(self) -> None:
         try:
             self.outcome = self._work(self)
-        except _Cancelled:
+        except (_Cancelled, Cancelled):
             adapter.log("info", f"{self.title}: cancelled")
             _message(f"{self.title}: cancelled. Nothing was changed.")
         except (ParseError, OSError) as exc:
@@ -515,7 +537,7 @@ def cmd_info(bv: Any) -> Optional[FlirtTask]:
 
     def work(task: FlirtTask) -> SignatureSet:
         task.check(f"reading {os.path.basename(path)}")
-        signatures = load_signature_file(path)
+        signatures = load_signature_file(path, should_cancel=lambda: bool(task.cancelled))
         report = info_report(signatures)
         adapter.log("info", f"{signatures.source}: {signatures.kind} file with {signatures.module_count} module(s)")
         _show(bv, f"{TITLE}: {signatures.source}", report)

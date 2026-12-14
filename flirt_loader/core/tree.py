@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import itertools
 from typing import Dict, Iterable, List, Optional, Sequence, Tuple
 
 from .constants import MAX_NODE_LENGTH, PATTERN_LENGTH, NameFlag
@@ -28,9 +29,9 @@ def module_from_pattern(entry: PatternEntry, *, tail_limit: Optional[int] = None
         SigPublic(public.offset, public.name, int(NameFlag.LOCAL) if public.local else 0)
         for public in sorted(entry.publics, key=lambda item: item.offset)
     ]
-    tails = [TailByte(index, value) for index, (value, mask) in enumerate(zip(entry.tail, entry.tail_mask)) if mask]
-    if tail_limit is not None:
-        tails = tails[: max(0, tail_limit)]
+    fixed = (TailByte(index, value) for index, (value, mask) in enumerate(zip(entry.tail, entry.tail_mask)) if mask)
+    # only the kept tail bytes are ever built (a .pat tail holds up to 1 MiB of them)
+    tails = list(fixed if tail_limit is None else itertools.islice(fixed, max(0, tail_limit)))
     refs = [SigReference(offset, name) for offset, name in entry.ref_names]
     return SigModule(entry.crc_len, entry.crc16, entry.total_len, publics, tails, refs)
 

@@ -39,7 +39,7 @@ from __future__ import annotations
 
 import zlib
 from dataclasses import dataclass
-from typing import List, Optional, Tuple, Union
+from typing import Callable, List, Optional, Tuple, Union
 
 from .arch import arch_name
 from .bytereader import ByteReader
@@ -51,7 +51,7 @@ from .constants import (
     Feature,
     ModuleFlag,
 )
-from .errors import ParseError
+from .errors import ParseError, poll_cancel
 from .names import MAX_NAME_LENGTH
 from .sig_model import (
     SigFile,
@@ -189,8 +189,12 @@ def _inflate(data: bytes, limit: int) -> bytes:
 class _TreeParser:
     """Iterative reader of the node tree (no recursion, every count capped)."""
 
-    def __init__(self, reader: ByteReader, version: int, limits: SigLimits) -> None:
+    def __init__(
+        self, reader: ByteReader, version: int, limits: SigLimits, should_cancel: Optional[Callable[[], bool]] = None
+    ) -> None:
         self.r = reader
+        self.should_cancel = should_cancel
+        self.steps = 0
         self.version = version
         self.limits = limits
         self.nodes = 0
@@ -209,6 +213,8 @@ class _TreeParser:
         self.check_child_count(count)
         stack: List[List] = [[root, count, 0]]
         while stack:
+            poll_cancel(self.should_cancel, self.steps)
+            self.steps += 1
             frame = stack[-1]
             if frame[1] == 0:
                 stack.pop()
@@ -267,6 +273,8 @@ class _TreeParser:
             crc_len = r.u8()
             crc16 = r.u16be()
             while True:
+                poll_cancel(self.should_cancel, self.steps)
+                self.steps += 1
                 length = self.read_offset()
                 publics, flags = self.read_publics()
                 tails = self.read_tail_bytes() if flags & ModuleFlag.HAS_TAIL_BYTES else []
@@ -334,8 +342,10 @@ class _TreeParser:
         return refs
 
 
-def parse_sig(data: BytesLike, *, limits: Optional[SigLimits] = None) -> SigFile:
-    """Parse a complete ``.sig`` file."""
+def parse_sig(
+    data: BytesLike, *, limits: Optional[SigLimits] = None, should_cancel: Optional[Callable[[], bool]] = None
+) -> SigFile:
+    """Parse a complete ``.sig`` file; ``should_cancel()`` is polled while reading the tree (raises Cancelled)."""
     if not isinstance(data, (bytes, bytearray, memoryview)):
         raise TypeError(f"parse_sig needs bytes, not {type(data).__name__}")
     limits = limits or DEFAULT_LIMITS
@@ -347,7 +357,7 @@ def parse_sig(data: BytesLike, *, limits: Optional[SigLimits] = None) -> SigFile
     if header.features & Feature.COMPRESSED:
         body = _inflate(body, limits.max_decompressed)
     reader = ByteReader(body, what="signature tree")
-    tree = _TreeParser(reader, header.version, limits).parse()
+    tree = _TreeParser(reader, header.version, limits, should_cancel).parse()
     sig = SigFile(header.version, arch_name(header.arch_id), tree, header, library_name)
     sig.trailing_bytes = reader.remaining
     return sig

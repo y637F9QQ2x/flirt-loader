@@ -710,6 +710,8 @@ class Function:
         self.tags: List[Tag] = []
         self.user_type: Any = None
         self.fail_address_ranges = False
+        #: platform of this function when it differs from the view's (Thumb code in an ARM view)
+        self._platform: Optional[Platform] = None
 
     def __repr__(self) -> str:
         return f"<func: {self.name}@{self._start:#x}>"
@@ -725,6 +727,10 @@ class Function:
     @property
     def arch(self) -> Optional[Architecture]:
         return self._view.arch
+
+    @property
+    def platform(self) -> Optional[Platform]:
+        return self._platform if self._platform is not None else self._view.platform
 
     @property
     def symbol(self) -> CoreSymbol:
@@ -831,8 +837,11 @@ class BinaryView:
         self.platform: Optional[Platform] = Platform("windows-x86") if arch else None
         self.endianness = Endianness.LittleEndian
         self.relocations: List[Tuple[int, int]] = []
-        self.analysis_progress = AnalysisProgress(AnalysisState.IdleState)
+        self._analysis_progress = AnalysisProgress(AnalysisState.IdleState)
         self.analysis_waits = 0
+        self.analysis_updates = 0
+        #: reads of ``analysis_progress`` after update_analysis() that still report the busy state (None: forever)
+        self.analysis_busy_polls: Optional[int] = 0
         self.entry_addresses: List[int] = []
         self._tag_types: Dict[str, TagType] = {}
         self.fail_create_function = False
@@ -871,6 +880,28 @@ class BinaryView:
     def update_analysis_and_wait(self) -> None:
         self.analysis_waits += 1
         self.analysis_progress = AnalysisProgress(AnalysisState.IdleState)
+
+    def update_analysis(self) -> None:
+        """Starts the analysis and returns; the state stays busy for ``analysis_busy_polls`` reads of it.
+
+        ``analysis_waits`` counts this request too: the caller polls the state until the analysis is done.
+        """
+        self.analysis_waits += 1
+        self.analysis_updates += 1
+
+    @property
+    def analysis_progress(self) -> AnalysisProgress:
+        idle = (AnalysisState.InitialState, AnalysisState.HoldState, AnalysisState.IdleState)
+        if self.analysis_updates and self._analysis_progress.state not in idle and self.analysis_busy_polls is not None:
+            if self.analysis_busy_polls <= 0:
+                self._analysis_progress = AnalysisProgress(AnalysisState.IdleState)
+            else:
+                self.analysis_busy_polls -= 1
+        return self._analysis_progress
+
+    @analysis_progress.setter
+    def analysis_progress(self, value: AnalysisProgress) -> None:
+        self._analysis_progress = value
 
     @property
     def segments(self) -> List[Segment]:
@@ -930,7 +961,10 @@ class BinaryView:
             raise Exception("Attempting to call create_user_function with no specified platform")
         if self.fail_create_function:
             return None
-        return self._functions.get(addr) or self.add_function(addr)
+        func = self._functions.get(addr) or self.add_function(addr)
+        if plat is not None:
+            func._platform = plat
+        return func
 
     def remove_user_function(self, func: Function) -> None:
         self._functions.pop(func.start, None)

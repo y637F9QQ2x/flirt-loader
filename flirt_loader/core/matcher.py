@@ -33,7 +33,9 @@ each of their confidences is divided by the number of distinct names.  At
 most :data:`MAX_COLLISION_NAMES` of them (the strongest) are returned, so a
 signature file with thousands of identical modules cannot make every result
 hold thousands of alternatives; the confidence is still divided by the full
-number of names.
+number of names.  When more than :data:`MAX_ACCEPTED_MODULES` modules match
+one function, matching it stops there and it is reported as a collision
+whose confidence is divided by at least that number.
 """
 
 from __future__ import annotations
@@ -43,6 +45,7 @@ from dataclasses import dataclass
 from typing import Callable, Dict, FrozenSet, Iterable, List, NamedTuple, Optional, Sequence, Set, Tuple, Union
 
 from .crc16 import flirt_crc16
+from .errors import Cancelled, poll_cancel
 from .names import names_equivalent, normalize_reference_name
 from .pat_parser import PatternEntry
 from .sig_model import SigFile, SigModule, SigNode
@@ -62,6 +65,8 @@ __all__ = [
     "PAT_TAIL_WINDOW",
     "MAX_COLLISION_NAMES",
     "MAX_DOMINANCE_KEYS",
+    "MAX_ACCEPTED_MODULES",
+    "Cancelled",
 ]
 
 #: Evidence (verified bytes) that yields confidence 1.0.
@@ -80,6 +85,10 @@ MAX_COLLISION_NAMES = 64
 #: Above this many distinct evidence sets among the modules matching one function, the subset rule (see the
 #: module docstring) is skipped and only the extent rules apply; only crafted signature files get there.
 MAX_DOMINANCE_KEYS = 128
+#: Most matching modules collected for one function.  When more match, the walk stops and the function is
+#: reported as a collision whose confidence is divided by at least this number (only crafted or degenerate
+#: signature files get there); this bounds the time and memory one function can take.
+MAX_ACCEPTED_MODULES = 8192
 
 
 @dataclass(frozen=True)
@@ -113,6 +122,10 @@ RefNames = Union[None, str, RefTarget, Iterable[str]]
 RefResolver = Callable[[int], RefNames]
 
 SignatureSource = Union[SigFile, SigNode, Sequence[PatternEntry]]
+CancelCheck = Optional[Callable[[], bool]]
+
+#: ``bytes.translate`` table turning a 0x00/0xFF mask into the digits of a base-2 number.
+_BIT_DIGITS = bytes.maketrans(b"\x00\xff", b"01")
 
 
 @dataclass(frozen=True)
@@ -151,11 +164,18 @@ class MatchOutcome(NamedTuple):
 class _Candidate:
     __slots__ = (
         "crc_len", "crc16", "length", "tails", "refs", "name", "offset", "publics", "public_offsets", "flagged",
-        "order", "fixed", "pattern_bits", "depth",
+        "order", "fixed", "pattern_bits", "depth", "tail_span", "tail_value", "tail_mask", "tail_count", "tail_end",
     )
 
     def __init__(
-        self, module: SigModule, fixed: int, order: int, tail_window: Optional[int], pattern_bits: int, depth: int
+        self,
+        module: SigModule,
+        fixed: int,
+        order: int,
+        tail_window: Optional[int],
+        pattern_bits: int,
+        depth: int,
+        pat_tail: Optional[Tuple[bytes, bytes]] = None,
     ) -> None:
         publics = tuple((p.offset, p.name, p.local) for p in module.publics if p.name)
         primary = next((p for p in module.publics if p.name and p.offset == 0), None)
@@ -168,6 +188,24 @@ class _Candidate:
         if tail_window is not None:
             tails = ((offset, value) for offset, value in tails if offset < tail_window)
         self.tails: Tuple[Tuple[int, int], ...] = tuple(tails)
+        #: a .pat tail (``(tail bytes, tail mask)`` of the entry) is kept as one masked block: offsets
+        #: ``0..tail_span-1`` as little-endian integers, two bytes per tail byte instead of a tuple per fixed byte
+        self.tail_span = 0
+        self.tail_value = 0
+        self.tail_mask = 0
+        if pat_tail is not None:
+            values, mask = pat_tail
+            if tail_window is not None:
+                values, mask = values[:tail_window], mask[:tail_window]
+            span = len(mask.rstrip(b"\x00"))
+            self.tail_span = span
+            self.tail_mask = int.from_bytes(mask[:span], "little")
+            self.tail_value = int.from_bytes(values[:span], "little") & self.tail_mask
+            self.tail_count = len(self.tails) + span - mask.count(0, 0, span)
+        else:
+            self.tail_count = len(self.tails)
+        #: bytes after the CRC block needed to check every tail byte
+        self.tail_end = max([self.tail_span] + [offset + 1 for offset, _ in self.tails])
         self.refs: Tuple[Tuple[int, str], ...] = tuple((r.offset, r.name) for r in module.references if r.name)
         self.name = primary.name
         self.offset = primary.offset
@@ -187,6 +225,9 @@ class _Candidate:
         tail_start = self.depth + self.crc_len
         for offset, _ in self.tails:
             bits |= 1 << (tail_start + offset)
+        if self.tail_span:
+            mask = self.tail_mask.to_bytes(self.tail_span, "little")
+            bits |= int(mask[::-1].translate(_BIT_DIGITS), 2) << tail_start
         return bits
 
     def overruns(self, extent: FunctionExtent) -> bool:
@@ -246,8 +287,10 @@ class Matcher:
     verified as well).
     """
 
-    def __init__(self, source: SignatureSource) -> None:
+    def __init__(self, source: SignatureSource, *, should_cancel: CancelCheck = None) -> None:
+        """Compile ``source``; ``should_cancel()`` is polled while doing so (raises :class:`Cancelled`)."""
         tail_window: Optional[int] = None
+        pat_tails: Dict[int, Tuple[bytes, bytes]] = {}
         if isinstance(source, SigFile):
             root = source.tree
         elif isinstance(source, SigNode):
@@ -257,30 +300,44 @@ class Matcher:
             for entry in entries:
                 if not isinstance(entry, PatternEntry):
                     raise TypeError("signatures must be a SigFile, a SigNode or PatternEntry objects")
-            root = build_tree((e.leading_bytes, e.mask, module_from_pattern(e)) for e in entries)
+            # the tree modules carry no TailByte objects: each candidate keeps its entry's tail as one block
+            modules = [module_from_pattern(e, tail_limit=0) for e in entries]
+            pat_tails = {id(module): (entry.tail, entry.tail_mask) for module, entry in zip(modules, entries)}
+            root = build_tree((e.leading_bytes, e.mask, module) for e, module in zip(entries, modules))
             tail_window = PAT_TAIL_WINDOW
         self.module_count = 0
         #: bytes from the function start that suffice to check every module
         self.needed_length = 0
-        self._root = self._compile(root, tail_window)
+        self._root = self._compile(root, tail_window, pat_tails, should_cancel)
 
-    def _compile(self, root: SigNode, tail_window: Optional[int]) -> _Node:
+    def _compile(
+        self,
+        root: SigNode,
+        tail_window: Optional[int],
+        pat_tails: Dict[int, Tuple[bytes, bytes]],
+        should_cancel: CancelCheck,
+    ) -> _Node:
         """Iterative pre-order copy of the tree with per-node first-byte indexes."""
         compiled_root = _Node(root, 0, 0, 0)
         order = 0
         stack: List[Tuple[SigNode, _Node, int]] = [(root, compiled_root, len(root.pattern))]
+        steps = 0
         while stack:
+            poll_cancel(should_cancel, steps)
+            steps += 1
             node, compiled, depth = stack.pop()
             for module in node.modules:
+                poll_cancel(should_cancel, steps)
+                steps += 1
                 self.module_count += 1
                 if not any(public.name for public in module.publics):
                     continue  # nothing to report for a module without names
-                candidate = _Candidate(module, compiled.fixed, order, tail_window, compiled.bits, depth)
+                candidate = _Candidate(
+                    module, compiled.fixed, order, tail_window, compiled.bits, depth, pat_tails.get(id(module))
+                )
                 order += 1
                 compiled.candidates.append(candidate)
-                end = depth + candidate.crc_len
-                if candidate.tails:
-                    end += max(offset for offset, _ in candidate.tails) + 1
+                end = depth + candidate.crc_len + candidate.tail_end
                 self.needed_length = max(self.needed_length, end, depth)
             pending: List[Tuple[SigNode, _Node, int]] = []
             for child in node.children:
@@ -300,8 +357,12 @@ class Matcher:
         ref_resolver: Optional[RefResolver] = None,
         min_confidence: float = 0.0,
         extent: Optional[FunctionExtent] = None,
+        should_cancel: CancelCheck = None,
     ) -> MatchOutcome:
-        """Like :meth:`match`, and also tell whether more bytes could have changed the result."""
+        """Like :meth:`match`, and also tell whether more bytes could have changed the result.
+
+        ``should_cancel()`` is polled every few thousand modules checked (raises :class:`Cancelled`).
+        """
         if not isinstance(func_bytes, (bytes, bytearray, memoryview)):
             raise TypeError(f"function bytes must be bytes-like, not {type(func_bytes).__name__}")
         buf = bytes(func_bytes)
@@ -309,8 +370,10 @@ class Matcher:
         truncated = False
         crc_cache: Dict[Tuple[int, int], int] = {}
         accepted: List[_Accepted] = []
+        overflow = False
+        checked = 0
         stack: List[Tuple[_Node, int]] = [(self._root, 0)]
-        while stack:
+        while stack and not overflow:
             node, pos = stack.pop()
             matched = True
             for index, value in node.checks:
@@ -326,11 +389,16 @@ class Matcher:
                 continue
             end = pos + node.length
             for candidate in node.candidates:
+                poll_cancel(should_cancel, checked)
+                checked += 1
                 outcome = _verify(candidate, end, buf, ref_resolver, crc_cache)
                 if outcome is _SHORT:
                     truncated = True
                 elif outcome is not None:
                     accepted.append(_Accepted(candidate, *outcome))  # type: ignore[misc]
+                    if len(accepted) > MAX_ACCEPTED_MODULES:
+                        overflow = True
+                        break
             for child in node.wild_first:
                 stack.append((child, end))
             if node.by_first:
@@ -339,7 +407,7 @@ class Matcher:
                         stack.append((child, end))
                 else:
                     truncated = True
-        return MatchOutcome(_rank(accepted, min_confidence, extent), truncated)
+        return MatchOutcome(_rank(accepted, min_confidence, extent, overflow), truncated)
 
     def match(
         self,
@@ -378,6 +446,16 @@ def _verify(
             return _SHORT
         if buf[where] != value:
             return None
+    if candidate.tail_span:
+        span = candidate.tail_span
+        have = buf[crc_end:crc_end + span]
+        mask = candidate.tail_mask
+        if len(have) < span:
+            mask &= (1 << (8 * len(have))) - 1  # the block runs past the end of ``buf``: check the bytes present
+        if int.from_bytes(have, "little") & mask != candidate.tail_value & mask:
+            return None
+        if len(have) < span:
+            return _SHORT
     verified: List[Tuple[int, str]] = []
     unresolved = 0
     if candidate.refs:
@@ -392,7 +470,7 @@ def _verify(
                     return None  # the code refers to something else
                 else:
                     unresolved += 1
-    evidence = candidate.fixed + candidate.crc_len + len(candidate.tails) + REFERENCE_WEIGHT * len(verified)
+    evidence = candidate.fixed + candidate.crc_len + candidate.tail_count + REFERENCE_WEIGHT * len(verified)
     if evidence <= 0:
         return None  # nothing was actually compared
     return evidence, frozenset(verified), unresolved
@@ -463,12 +541,13 @@ def _narrow(groups: Dict[Tuple[str, int], List[_Accepted]], extent: Optional[Fun
 
 
 def _rank(
-    accepted: List[_Accepted], min_confidence: float, extent: Optional[FunctionExtent] = None
+    accepted: List[_Accepted], min_confidence: float, extent: Optional[FunctionExtent] = None, overflow: bool = False
 ) -> List[MatchResult]:
+    """Results of the matching modules; ``overflow``: more than MAX_ACCEPTED_MODULES matched (not all collected)."""
     groups: Dict[Tuple[str, int], List[_Accepted]] = {}
     for item in accepted:
         groups.setdefault((item.candidate.name, item.candidate.offset), []).append(item)
-    if len(groups) > 1:
+    if len(groups) > 1 and not overflow:  # an incomplete set cannot tell which names other names rule out
         _narrow(groups, extent)
     best: Dict[Tuple[str, int], Tuple[Tuple[float, int, int], _Accepted, float]] = {}
     for key, items in groups.items():
@@ -480,7 +559,7 @@ def _rank(
             current = best.get(key)
             if current is None or rank > current[0]:
                 best[key] = (rank, item, confidence)
-    distinct = len(best)
+    distinct = max(len(best), MAX_ACCEPTED_MODULES) if overflow else len(best)
     shown = sorted(best.items(), key=lambda entry: (-entry[1][2], -entry[1][1].evidence, entry[0]))
     shown = shown[:MAX_COLLISION_NAMES]
     shown_keys = sorted(key for key, _ in shown)
