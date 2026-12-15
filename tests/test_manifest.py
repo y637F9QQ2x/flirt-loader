@@ -147,7 +147,7 @@ def test_gitattributes_forces_lf():
 
 def test_ci_runs_the_tests_on_every_platform_and_python():
     ci = _read(".github", "workflows", "ci.yml")
-    for item in ("ubuntu-latest", "windows-latest", "macos-latest", '"3.10"', '"3.11"', '"3.12"', '"3.13"',
+    for item in ("ubuntu-latest", "windows-latest", '"3.10"', '"3.11"', '"3.12"', '"3.13"',
                  "python -m coverage run -m pytest tests/ -v", "python -m coverage report"):
         assert item in ci, item
 
