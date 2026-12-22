@@ -425,6 +425,8 @@ class ScanResult:
     matches: Dict[int, List[MatchResult]] = field(default_factory=dict)
     scanned: int = 0
     failed: int = 0
+    #: start addresses of the functions counted in ``failed`` (``("unknown", index)`` when unreadable)
+    failed_at: Set[Any] = field(default_factory=set)
     cancelled: bool = False
     #: functions whose result depended on referenced names (re-checked once names are planned)
     ref_sensitive: Set[int] = field(default_factory=set)
@@ -504,6 +506,8 @@ def scan_functions(
             break
         except Exception as exc:
             result.failed += 1
+            start = _attempt(lambda: int(func.start))
+            result.failed_at.add(("unknown", index) if start is None else start)
             log("debug", f"could not match a function: {exc}")
             continue
         result.scanned += 1
@@ -999,6 +1003,35 @@ def _symbol_names(symbol: Any) -> Set[str]:
     return names
 
 
+def _given_names(bv: Any, name: str) -> Set[str]:
+    """Every form under which a name this plugin gave can show up as a later run's previous name."""
+    names = {name}
+    demangled = _attempt(lambda: demangle_name(bv, name))
+    if isinstance(demangled, Demangled):
+        names.update((demangled.short_name, demangled.full_name))
+    return names
+
+
+def _splice_superseded(bv: Any, record: Dict[str, Any], later: Optional[Dict[str, Any]]) -> bool:
+    """Hand ``record``'s previous name on to ``later`` when a later run replaced ``record``'s name.
+
+    ``later`` is the next kept record at the same address.  When its
+    previous name is the name ``record`` gave, removing ``record`` alone must
+    not leave ``later`` restoring that name: ``later`` takes over what
+    ``record`` would have restored.  Returns ``True`` when it did.
+    """
+    if later is None or not later.get("previous_user"):
+        return False
+    previous = later.get("previous")
+    name = record.get("name")
+    if not isinstance(previous, str) or not isinstance(name, str) or previous not in _given_names(bv, name):
+        return False
+    later["previous"] = record.get("previous")
+    later["previous_user"] = bool(record.get("previous_user"))
+    later["previous_type"] = record.get("previous_type", 0) if record.get("previous_user") else 0
+    return True
+
+
 def remove_applied_detailed(
     bv: Any, source: Optional[str] = None, *, progress: Optional[Callable[[int, int], None]] = None
 ) -> RemoveOutcome:
@@ -1064,14 +1097,19 @@ def _remove_applied(
                     left = True
             if left:
                 kept_tags.append(address)
+        # the oldest kept record at each address that is newer than the record being looked at
+        next_kept: Dict[Any, Dict[str, Any]] = {}
         for record in reversed(records["renames"]):
             advance()
             if source is not None and record.get("source") != source:
                 remaining.append(record)
+                next_kept[record.get("address")] = record
                 continue
             address = record["address"]
             current = bv.get_symbol_at(address)
             if current is None or current.auto or record["name"] not in _symbol_names(current):
+                if source is not None and _splice_superseded(bv, record, next_kept.get(address)):
+                    continue
                 if current is not None and not current.auto:
                     outcome.kept += 1
                 continue

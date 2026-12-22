@@ -70,7 +70,7 @@ def test_comment_merging_keeps_user_text():
     assert strip_comment(None) == ""  # type: ignore[arg-type]
 
 
-@pytest.mark.parametrize("separator", [" ", " ", "\x85"])
+@pytest.mark.parametrize("separator", ["\u2028", "\u2029", "\x85"])
 def test_names_with_unicode_line_separators_stay_on_one_comment_line(separator):
     """str.splitlines would split these; a plugin line must be removed whole, keeping only the user's text."""
     comment = f"[FLIRT] a{separator}b (signature match, 100%, x.sig)\nuser"
@@ -82,7 +82,7 @@ def test_names_with_unicode_line_separators_stay_on_one_comment_line(separator):
 
 def test_comment_lines_split_only_at_line_feeds_and_carriage_returns():
     assert comment_lines("a\r\nb\rc\nd") == ["a", "b", "c", "d"]
-    assert comment_lines("a b\x85c") == ["a b\x85c"]
+    assert comment_lines("a\u2028b\x85c") == ["a\u2028b\x85c"]
     assert comment_lines("") == [""] and comment_lines("a\n") == ["a", ""]
     assert strip_comment("user\r\n[FLIRT] x\r\nmore") == "user\nmore"
 

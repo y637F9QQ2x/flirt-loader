@@ -78,6 +78,7 @@ class FileResult:
     warnings: List[str] = field(default_factory=list)
     scanned: int = 0
     matched: int = 0
+    failed: int = 0  # functions that could not be matched (an error while reading or matching them)
 
     @property
     def used(self) -> bool:
@@ -89,6 +90,7 @@ class RunResult:
     plan: Plan = field(default_factory=Plan)
     applied: List[PlannedRename] = field(default_factory=list)
     scanned: int = 0
+    failed: int = 0  # functions that could not be matched, summed over the files
     cancelled: bool = False
     declined: bool = False  # the user chose not to apply mismatching signatures
     preview: bool = False
@@ -245,10 +247,7 @@ def run(
         if cancelled():
             result.cancelled = True
             return result
-        source = os.path.basename(path)
-        if any(other.source == source for other in result.files):
-            source = path  # two files of the same name (from different folders): tell them apart
-        item = FileResult(path, source)
+        item = FileResult(path, _unique_source(path, {other.source for other in result.files}))
         result.files.append(item)
         report(f"reading {item.source}")
         try:
@@ -321,6 +320,7 @@ def run(
             targets_for[item.source] = requested
 
     scans: Dict[str, adapter.ScanResult] = {}
+    failed_at: Dict[str, Set[Any]] = {}
     for item in loaded:
         signatures = item.signatures
         assert signatures is not None
@@ -340,6 +340,7 @@ def run(
             result.scanned = scan.scanned
             return result
         scans[item.source] = scan
+        failed_at[item.source] = set(scan.failed_at)
         item.scanned = scan.scanned
     result.scanned = max(scan.scanned for scan in scans.values())
     if result.scanned == 0:
@@ -397,6 +398,7 @@ def run(
                     result.cancelled = True
                     return result
                 scan.ref_targets |= rescan.ref_targets
+                failed_at[item.source] |= rescan.failed_at
                 for func in again:
                     address = _start_of(func)
                     if address in rescan.matches:
@@ -413,6 +415,7 @@ def run(
             )
     for item in loaded:
         item.matched = len(scans[item.source].matches)
+    _report_failed(result, loaded, failed_at)
     result.plan = plan
     _log_plan_limits(plan)
     if preview:
@@ -447,6 +450,43 @@ def run(
     if outcome.typed:
         result.notes.append(f"Applied {outcome.typed} prototype(s) from demangled names.")
     return result
+
+
+def _unique_source(path: str, taken: Set[str]) -> str:
+    """The label of ``path`` in this run: its file name, unless an earlier file of the run already uses it.
+
+    Two files of the same name (from different folders) are told apart by
+    their path, then by their absolute path; when even that is taken (the
+    same file given twice), a counter is appended.
+    """
+    for candidate in (os.path.basename(path), path, os.path.abspath(path)):
+        if candidate and candidate not in taken:
+            return candidate
+    base = os.path.abspath(path)
+    number = 2
+    while f"{base} ({number})" in taken:
+        number += 1
+    return f"{base} ({number})"
+
+
+def _report_failed(result: RunResult, loaded: Sequence[FileResult], failed_at: Mapping[str, Set[Any]]) -> None:
+    """Count, log at warn level and report the functions whose matching raised (they are in no other count)."""
+    for item in loaded:
+        item.failed = len(failed_at.get(item.source, ()))
+    result.failed = sum(item.failed for item in loaded)
+    if not result.failed:
+        return
+    several = len(loaded) > 1
+    for item in loaded:
+        if item.failed:
+            prefix = f"{item.source}: " if several else ""
+            adapter.log("warn", f"{prefix}{item.failed} function(s) could not be matched (an error while reading or "
+                                "matching them); they are not in the counts")
+    detail = ", ".join(f"{item.source}: {item.failed}" for item in loaded if item.failed) if several else ""
+    result.warnings.append(
+        f"{result.failed} function(s) could not be matched because reading or matching them failed"
+        + (f" ({detail})" if detail else "") + "; see the log"
+    )
 
 
 def _log_plan_limits(plan: Plan) -> None:

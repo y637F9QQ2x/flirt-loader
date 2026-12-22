@@ -131,7 +131,7 @@ References to functions that the same run names are handled in further
 passes: after planning, the planned names are offered to the reference check
 and the functions whose result depended on references are matched again,
 until the plan stops changing (at most 4 passes). A wrapper that calls
-`sub_401000` can therefore be identified once `sub_401000` is recognised as
+`sub_401000` can therefore be identified once `sub_401000` is recognized as
 `_strlen` by the same file.
 
 The tree in a `.sig` file is searched along every matching branch, so
@@ -224,7 +224,11 @@ command.
 prompts or report windows, for scripts and headless use:
 
 ```python
-plugin = ...  # the flirt_loader.plugin module of the installed extension
+import sys
+
+# Binary Ninja imports the extension under a name of its own; find its plugin module.
+# (With a checkout of this repository on sys.path, `import flirt_loader.plugin as plugin` works too.)
+plugin = next(module for name, module in sys.modules.items() if name.endswith(".flirt_loader.plugin"))
 result = plugin.apply_signatures(bv, "/path/to/vc32rtf.sig")             # one file
 result = plugin.apply_signatures(bv, ["/sigs/a.sig", "/sigs/b.pat"])     # several files, combined
 result = plugin.apply_signatures(bv, "/sigs", preview=True)              # a folder, changing nothing
@@ -249,14 +253,16 @@ result into the same Markdown report the commands show.
 - `.pat` text files: the 32-byte pattern, CRC length, CRC-16, module length,
   `:offset name` public names (`:offset@ name` for local names), `^offset name`
   and `^-offset name` references, optional tail bytes, and the `---`
-  terminator. Malformed lines are skipped and reported; a file without any
-  valid line is rejected.
+  terminator. Malformed lines are skipped and reported; a file in which
+  every pattern line is malformed is rejected, while a file without any
+  pattern line (empty, or only the `---` terminator) loads with the warning
+  "the pattern file contains no patterns" and matches nothing.
 - Processor ids up to `PLFM_WASM` (75), including RISC-V (`rv32gc`/`rv64gc`)
   and Xtensa.
 
 The CRC is the one FLIRT uses: CRC-16/X-25 (polynomial 0x1021 reflected,
 initial value 0xFFFF, final XOR 0xFFFF) with the two result bytes swapped, the
-same value radare2, nampa and idb2pat compute. `CRC("123456789") = 0x6E90`.
+same value radare2, NAMPA and idb2pat compute. `CRC("123456789") = 0x6E90`.
 
 Hard limits protect against hostile files: 128 MiB per file and per
 decompressed tree, 2,000,000 tree nodes and modules, 4,000,000 public names,
@@ -284,6 +290,9 @@ hold in memory is rejected the same way.
 - The file type and operating system checks only cover PE, COFF and ELF views
   and Windows/Unix-like platforms; for other views no check is done. For
   unmapped architectures the processor check is skipped.
+- FLIRT Loader does not include or download any signature files. Signature
+  files shipped with IDA are part of IDA and covered by its license; use only
+  signature files you are entitled to use.
 - FLIRT Loader does not create signatures. The core package contains a `.pat`
   writer and a `.sig` writer, but they are used only by the tests (round
   trips); there is no command for them, and their output has not been checked
@@ -313,7 +322,8 @@ projects below have published. With sincere thanks to:
   brought FLIRT signatures to Binary Ninja as a plugin long before this one.
 - **idb2pat** from Mandiant's [flare-ida](https://github.com/mandiant/flare-ida)
   (Apache-2.0, now archived), which writes `.pat` files from an IDA database.
-- Binary Ninja's own signature systems, WARP and the earlier
+- Binary Ninja's own signature systems, [WARP](https://github.com/Vector35/warp)
+  (Vector35, Apache-2.0) and the earlier
   [sigkit](https://github.com/Vector35/sigkit) (Vector35, MIT), are the
   native way to recognize library functions in Binary Ninja.
 

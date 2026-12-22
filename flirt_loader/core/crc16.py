@@ -5,7 +5,7 @@ leading pattern.  IDA's FLAIR tools compute it as **CRC-16/X-25** (catalogued
 by RevEng as CRC-16/IBM-SDLC: polynomial 0x1021 processed LSB-first, i.e. the
 reflected polynomial 0x8408, initial value 0xFFFF, final XOR 0xFFFF) and then
 **swap the two bytes of the result**; the CRC of zero bytes is 0.  The other
-open-source FLIRT tools credited in the README (radare2, nampa, idb2pat)
+open-source FLIRT tools credited in the README (radare2, NAMPA, idb2pat)
 compute the same value.  This module is written from the published CRC
 parameters (Greg Cook's catalogue, cited below), not from any of their code.
 

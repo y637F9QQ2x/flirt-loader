@@ -90,7 +90,7 @@ def test_long_module_fields():
 
 
 def test_terminator_blank_lines_crlf_and_bom():
-    text = "﻿\r\n" + COPY_LINE + "\r\n\r\n   \r\n---\r\nanything after the terminator is ignored\n"
+    text = "\ufeff\r\n" + COPY_LINE + "\r\n\r\n   \r\n---\r\nanything after the terminator is ignored\n"
     entries = parse_pat(text, require_terminator=True)
     assert len(entries) == 1 and entries[0].line == 2
 
@@ -271,7 +271,7 @@ def test_check_pat_name():
     assert check_pat_name("") == "empty name"
     assert "whitespace" in check_pat_name("a b")
     assert "whitespace" in check_pat_name("a\x7fb")
-    assert "control characters" in check_pat_name("a b") and "control characters" in check_pat_name("a b")
+    assert "control characters" in check_pat_name("a\u2028b") and "control characters" in check_pat_name("a\u2029b")
     assert "starts with" in check_pat_name("^x")
     assert "longer" in check_pat_name("x" * 20000)
     assert "Unicode" in check_pat_name("_lone\udcff")

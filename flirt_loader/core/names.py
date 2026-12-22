@@ -20,7 +20,7 @@ _DEFAULT_NAME_RE = re.compile(
     r"(?:sub|j_sub|nullsub|data|byte|word|dword|qword|unk|off|loc|lab|label|fcn|func|function)_[0-9A-Fa-f]+"
 )
 # C0/C1 controls, DEL and the Unicode line/paragraph separators (they would split a comment line)
-_CONTROL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f  ]")
+_CONTROL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f\u2028\u2029]")
 _STDCALL_SUFFIX_RE = re.compile(r"@\d+$")
 # ELF symbol versions: name@GLIBC_2.2.5 (reference) or name@@GLIBC_2.2.5 (default version)
 _ELF_VERSION_RE = re.compile(r"@@?[A-Za-z_][A-Za-z0-9_.]*$")
