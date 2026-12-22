@@ -31,7 +31,8 @@ or prefix-coded, see :mod:`.bytereader`):
 
 Every read is bounds-checked, every count is capped and the tree is walked
 iteratively, so malformed input raises :class:`ParseError` and nothing else.
-Bytes left over after the tree are counted in :attr:`SigFile.trailing_bytes`
+Bytes left over after the tree, and in a compressed file the bytes after the
+end of the compressed stream, are counted in :attr:`SigFile.trailing_bytes`
 (the loader reports them: they usually mean the layout was misread).
 """
 
@@ -164,8 +165,11 @@ def _looks_like_zlib(data: bytes) -> bool:
     return cmf & 0x0F == 8 and cmf >> 4 <= 7 and (cmf << 8 | flg) % 31 == 0 and not flg & 0x20
 
 
-def _inflate(data: bytes, limit: int) -> bytes:
-    """Decompress a zlib or raw-deflate stream, refusing output larger than ``limit``."""
+def _inflate(data: bytes, limit: int) -> Tuple[bytes, int]:
+    """Decompress a zlib or raw-deflate stream, refusing output larger than ``limit``.
+
+    Returns the output and the number of bytes after the end of the stream (ignored, but counted).
+    """
     attempts = ((15, "zlib"), (-15, "raw deflate"))
     if not _looks_like_zlib(data):
         attempts = attempts[::-1]
@@ -182,7 +186,7 @@ def _inflate(data: bytes, limit: int) -> bytes:
         if not decompressor.eof:
             failures.append(f"{kind}: stream is truncated")
             continue
-        return output
+        return output, len(decompressor.unused_data)
     raise ParseError("cannot decompress signature data (" + "; ".join(failures) + ")")
 
 
@@ -354,10 +358,11 @@ def parse_sig(
         raise ParseError(f"signature file is {len(data)} bytes; the limit is {limits.max_input}")
     header, library_name, body_offset = parse_sig_header(data)
     body = data[body_offset:]
+    after_stream = 0
     if header.features & Feature.COMPRESSED:
-        body = _inflate(body, limits.max_decompressed)
+        body, after_stream = _inflate(body, limits.max_decompressed)
     reader = ByteReader(body, what="signature tree")
     tree = _TreeParser(reader, header.version, limits, should_cancel).parse()
     sig = SigFile(header.version, arch_name(header.arch_id), tree, header, library_name)
-    sig.trailing_bytes = reader.remaining
+    sig.trailing_bytes = reader.remaining + after_stream
     return sig

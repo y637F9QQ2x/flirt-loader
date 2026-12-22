@@ -8,6 +8,12 @@ names the functions that match, as library functions. It reads both the
 binary `.sig` format and the text `.pat` format; the format is detected from
 the file contents, not from the extension.
 
+## Installation
+
+Install FLIRT Loader from the Extension Manager (**Plugins > Manage
+Extensions**), or clone this repository into the Binary Ninja user plugins
+folder and restart Binary Ninja.
+
 ## Commands
 
 All commands are under **Plugins > FLIRT Loader**.
@@ -346,11 +352,12 @@ round trips through both writers, comparisons of the tree matcher with a
 naive matcher, and seeded fuzzing (`random.Random(42)`, at least 2000
 iterations per parser).
 
-Optional environment variable:
+Optional environment variables:
 
 | Variable | Effect |
 |---|---|
 | `BN_INSTALL_DIR` | Binary Ninja install folder for `tests/test_api_conformance.py`, which checks the API the plugin uses against the installed Python API sources (skipped when no installation is found). |
+| `FLIRT_LOADER_PERF` | Set to any non-empty value to also run the elapsed-time assertions (CPU and wall-clock budgets), which are skipped by default because shared CI runners are slower than a development machine. The functional bounds always run. |
 
 ## License
 

@@ -135,11 +135,11 @@ def _load(
         raise ParseError("neither a FLIRT .sig file (no IDASGN magic) nor a text .pat file")
     errors: List[str] = []
     entries = parse_pat(decode_text(raw), strict=False, errors=errors, should_cancel=should_cancel)
+    count = f"at least {len(errors)}" if len(errors) >= MAX_COLLECTED_ERRORS else str(len(errors))
     if not entries and errors:
-        raise ParseError(f"no valid pattern line ({len(errors)} rejected, first: {errors[0]})")
+        raise ParseError(f"no valid pattern line ({count} rejected, first: {errors[0]})")
     warnings = []
     if errors:
-        count = f"at least {len(errors)}" if len(errors) >= MAX_COLLECTED_ERRORS else str(len(errors))
         warnings.append(f"skipped {count} malformed pattern line(s)")
         warnings.extend(errors[:MAX_REPORTED_LINE_ERRORS])
     if not entries:

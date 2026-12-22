@@ -243,6 +243,15 @@ def test_readme_documents_commands_and_settings():
         assert f"`{key}`" in readme, key
         assert f"| {properties['title']} |" in settings, key
     assert "`BN_INSTALL_DIR`" in _section(readme, "Development")
+    assert "`FLIRT_LOADER_PERF`" in _section(readme, "Development")
+
+
+def test_readme_explains_the_installation():
+    readme = _readme()
+    install = _flat(_section(readme, "Installation"))
+    assert "Plugins > Manage Extensions" in install
+    assert "user plugins folder" in install
+    assert readme.index("\n## Installation\n") < readme.index("\n## Commands\n")
 
 
 #: Wording that would claim priority or superiority over the credited tools.

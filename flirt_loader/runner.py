@@ -26,7 +26,7 @@ from .core.arch import ida_arch_for
 from .core.compat import check_compatibility
 from .core.errors import Cancelled, ParseError
 from .core.loader import SignatureSet, load_signatures
-from .core.matcher import MatchResult
+from .core.matcher import MAX_COLLISION_NAMES, MatchResult
 from .core.planner import Plan, PlannedRename, merge_file_matches, plan_renames
 from .core.report import FileRow
 from .fileio import read_file_capped
@@ -414,6 +414,7 @@ def run(
     for item in loaded:
         item.matched = len(scans[item.source].matches)
     result.plan = plan
+    _log_plan_limits(plan)
     if preview:
         result.applied = list(plan.renames)
         return result
@@ -446,6 +447,24 @@ def run(
     if outcome.typed:
         result.notes.append(f"Applied {outcome.typed} prototype(s) from demangled names.")
     return result
+
+
+def _log_plan_limits(plan: Plan) -> None:
+    """Log at warn level what the plan leaves out (the report shows the same under "Limits")."""
+    truncated = [item for item in list(plan.collisions) + list(plan.near_misses) if item.truncated]
+    if truncated:
+        count = max(item.total for item in truncated)
+        bound = "at least " if any(item.at_least for item in truncated) else ""
+        adapter.log(
+            "warn",
+            f"{len(truncated)} function(s) matched more names than are kept (at most {MAX_COLLISION_NAMES} are "
+            f"listed; the most for one function: {bound}{count})",
+        )
+    if plan.outside_module:
+        adapter.log(
+            "warn",
+            f"{plan.outside_module} name(s) of matched modules lie outside the module's length and were not applied",
+        )
 
 
 def _untag(found: MatchResult) -> MatchResult:

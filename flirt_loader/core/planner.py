@@ -21,6 +21,8 @@ module, :data:`MAX_MODULE_PROPOSALS` module names from all of them, at most
 :data:`MAX_CREATED_FUNCTIONS` functions are created and
 :data:`MAX_DROPPED` dropped names are listed.  What the limits leave out is
 only counted (:attr:`Plan.over_limit`, :attr:`Plan.dropped_over_limit`).
+Names a matched module defines outside its own length are not applied
+either; they are counted in :attr:`Plan.outside_module`.
 
 :func:`merge_file_matches` combines the results of several signature files
 before planning: when files disagree about a function, the file whose match
@@ -96,6 +98,15 @@ class CollisionNote:
     confidence: float  # best confidence before the collision penalty
     reason: str  # "collision" (several modules match) or "conflict" (module names disagree)
     source: str = ""
+    #: distinct names that matched, when more than ``candidates`` lists (at most MAX_COLLISION_NAMES); else 0
+    total: int = 0
+    #: ``total`` is only a lower bound (more modules matched than the matcher collects)
+    at_least: bool = False
+
+    @property
+    def truncated(self) -> bool:
+        """Whether ``candidates`` leaves out some of the names that matched."""
+        return self.at_least or self.total > len(self.candidates)
 
 
 @dataclass(frozen=True)
@@ -107,6 +118,13 @@ class NearMiss:
     candidates: Tuple[str, ...]  # one name, or every name of a collision
     confidence: float  # confidence before any collision penalty
     source: str = ""
+    total: int = 0  # as CollisionNote.total
+    at_least: bool = False  # as CollisionNote.at_least
+
+    @property
+    def truncated(self) -> bool:
+        """Whether ``candidates`` leaves out some of the names that matched."""
+        return self.at_least or self.total > len(self.candidates)
 
 
 @dataclass(frozen=True)
@@ -148,6 +166,8 @@ class Plan:
     over_limit: int = 0
     #: module names without a function that are not listed in ``dropped`` (more than MAX_DROPPED)
     dropped_over_limit: int = 0
+    #: names of matched modules that lie outside the module's own length (offset < 0 or >= its length)
+    outside_module: int = 0
     #: planning stopped because ``should_cancel`` asked for it; the plan is empty
     cancelled: bool = False
 
@@ -224,6 +244,7 @@ def _plan_into(
     extra: Dict[int, FunctionState] = {}
     dropped: Dict[Tuple[int, str], DroppedName] = {}
     rejected: Set[int] = set()  # addresses state_at refused: never asked again
+    over_dropped: Set[Tuple[int, str]] = set()  # dropped names counted in dropped_over_limit
     steps = 0
     budget = MAX_MODULE_PROPOSALS
 
@@ -235,9 +256,10 @@ def _plan_into(
 
     def drop(target: int, name: str, origin: int, source: str) -> None:
         key = (target, name)
-        if key in dropped:
+        if key in dropped or key in over_dropped:
             return
         if len(dropped) >= MAX_DROPPED:
+            over_dropped.add(key)
             plan.dropped_over_limit += 1
             return
         dropped[key] = DroppedName(target, name, origin, source)
@@ -272,11 +294,14 @@ def _plan_into(
             names = tuple(sorted({result.name for result in results}))
             sources = sorted({result.source for result in results})
             source = ", ".join(item for item in sources if item)
+            total = max([len(names)] + [result.total_names for result in results])
+            total = total if total > len(names) else 0  # 0: ``names`` lists every name that matched
+            at_least = any(result.names_at_least for result in results)
             if best < min_confidence:
                 plan.below_threshold += 1
-                plan.near_misses.append(NearMiss(address, current, names, best, source))
+                plan.near_misses.append(NearMiss(address, current, names, best, source, total, at_least))
                 continue
-            collided[address] = CollisionNote(address, current, names, best, "collision", source)
+            collided[address] = CollisionNote(address, current, names, best, "collision", source, total, at_least)
             continue
         best_result = results[0]
         if best_result.confidence < min_confidence:
@@ -290,22 +315,34 @@ def _plan_into(
             kind = _DIRECT if best_result.offset == 0 else _MODULE
             propose(address + best_result.offset, kind, best_result.name, best_result.confidence, address,
                     best_result.source)
+        else:
+            plan.outside_module += 1
         if apply_module_names:
             publics = best_result.publics
             primary = (best_result.offset, best_result.name)
             primary_seen = False
             taken = 0
+            seen_inside = seen_outside = 0  # names looked at so far, counted as in MatchResult.module_name_counts
             for index, (offset, name, _local) in enumerate(publics):
                 if not primary_seen and (offset, name) == primary:
                     primary_seen = True  # the matched name itself, handled above
                     continue
                 if taken >= MAX_MODULE_NAMES_PER_MATCH or budget <= 0:
-                    plan.over_limit += len(publics) - index
+                    counts = best_result.module_name_counts
+                    if counts is None:  # not known (a result not made by the matcher): every entry left
+                        plan.over_limit += len(publics) - index
+                    else:  # only the names that would have been proposed are over the limit
+                        plan.over_limit += counts[0] - seen_inside
+                        plan.outside_module += counts[1] - seen_outside
                     break
                 taken += 1
                 budget -= 1
                 if (offset, name) == primary or not 0 < offset < limit:
+                    if not 0 <= offset < limit:
+                        seen_outside += 1
+                        plan.outside_module += 1
                     continue
+                seen_inside += 1
                 propose(address + offset, _MODULE, name, best_result.confidence, address, best_result.source)
 
     collisions: Dict[int, CollisionNote] = dict(collided)
@@ -378,6 +415,11 @@ def merge_file_matches(
                 if current is None or (result.raw_confidence, result.evidence) > (current.raw_confidence, current.evidence):
                     best[key] = result
         distinct = len(best)
+        # a file may have matched more names than it returned: the merged count is at least its count
+        total = max([distinct] + [result.total_names for results in winners for result in results])
+        at_least = any(
+            result.names_at_least or result.total_names > len(results) for results in winners for result in results
+        )
         # at most MAX_COLLISION_NAMES names, the strongest first; the confidence still divides by all of them
         kept = sorted(
             best.items(),
@@ -389,7 +431,8 @@ def merge_file_matches(
             alternatives = tuple(other for other, other_offset in kept_keys if (other, other_offset) != (name, offset))
             confidence = result.raw_confidence / distinct if distinct > 1 else result.raw_confidence
             combined.append(dataclasses.replace(
-                result, confidence=round(confidence, 6), collision=distinct > 1, alternatives=alternatives
+                result, confidence=round(confidence, 6), collision=distinct > 1, alternatives=alternatives,
+                total_names=total, names_at_least=at_least,
             ))
         combined.sort(key=lambda result: (-result.confidence, result.name, result.offset, result.source))
         merged[address] = combined

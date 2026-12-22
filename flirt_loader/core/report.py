@@ -9,6 +9,7 @@ from typing import Iterable, List, Optional, Sequence, Tuple
 from .arch import arch_name
 from .constants import APP_TYPES, FEATURES, FILE_TYPES, OS_TYPES, describe_flags
 from .loader import SignatureSet
+from .matcher import MAX_COLLISION_NAMES
 from .planner import (
     MAX_CREATED_FUNCTIONS,
     MAX_DROPPED,
@@ -123,15 +124,21 @@ def _clip(text: object, limit: int = MAX_NAME_SHOWN) -> str:
     return text if len(text) <= limit else f"{text[:limit]}... ({len(text)} characters)"
 
 
-def _name_list(candidates: Sequence[str], limit: int) -> str:
+def _name_list(candidates: Sequence[str], limit: int, total: int = 0, at_least: bool = False) -> str:
+    """At most ``limit`` names; ``total`` is the full number of names (when more than ``candidates`` hold),
+    ``at_least`` marks it as a lower bound."""
     names = [_clip(name) for name in candidates[:limit]]
-    if len(candidates) > limit:
-        names.append(f"... {len(candidates) - limit} more")
+    total = max(total, len(candidates))
+    shown = min(limit, len(candidates))
+    if at_least:
+        names.append(f"... at least {total - shown} more")
+    elif total > shown:
+        names.append(f"... {total - shown} more")
     return ", ".join(names)
 
 
 def _collision_names(note: CollisionNote, limit: int) -> str:
-    return _name_list(note.candidates, limit)
+    return _name_list(note.candidates, limit, note.total, note.at_least)
 
 
 def collision_tag(note: CollisionNote, source: str, limit: int = 12) -> str:
@@ -315,7 +322,19 @@ def nothing_applied_hints(
         reason = dropped_names_reason(plan, create_functions=create_functions, single_function=single_function)
         hints.append(f"{len(plan.dropped) + plan.dropped_over_limit} module name(s) were not applied (see \"Module "
                      f"names without a function\"). {reason}")
+    if plan.outside_module:
+        hints.append(f"{plan.outside_module} {_OUTSIDE_MODULE}")
     return hints
+
+
+_OUTSIDE_MODULE = ("name(s) of matched modules were not applied: their offset lies outside the module's length, "
+                   "so they would land in unrelated code (the signature file is probably malformed).")
+
+
+def _truncated_collisions(plan: Plan) -> Tuple[int, bool]:
+    """How many collisions and near misses list only some of their names, and whether a count is a lower bound."""
+    items = [item for item in list(plan.collisions) + list(plan.near_misses) if item.truncated]
+    return len(items), any(item.at_least for item in items)
 
 
 def limits_hint(plan: Plan) -> Optional[str]:
@@ -331,6 +350,13 @@ def limits_hint(plan: Plan) -> Optional[str]:
         parts.append(
             f"{plan.dropped_over_limit} more module name(s) without a function are not listed (at most "
             f"{MAX_DROPPED} are)."
+        )
+    truncated, at_least = _truncated_collisions(plan)
+    if truncated:
+        parts.append(
+            f"{truncated} function(s) matched more names than are kept (at most {MAX_COLLISION_NAMES} candidates "
+            "per function, the strongest); their candidate lists are incomplete"
+            + (" and their counts are lower bounds (\"at least\")." if at_least else ".")
         )
     return " ".join(parts) if parts else None
 
@@ -386,6 +412,8 @@ def apply_report(
     ]
     if plan.dropped:
         lines.append(f"- module names without a function (not applied): {len(plan.dropped) + plan.dropped_over_limit}")
+    if plan.outside_module:
+        lines.append(f"- module names outside the matched module (not applied): {plan.outside_module}")
     lines.append("")
     limits = limits_hint(plan)
     if limits:
@@ -445,7 +473,7 @@ def apply_report(
                 (
                     address_cell(note.address, links),
                     escape_markdown(_clip(note.current_name)),
-                    escape_markdown(_name_list(note.candidates, _CANDIDATES_SHOWN)),
+                    escape_markdown(_name_list(note.candidates, _CANDIDATES_SHOWN, note.total, note.at_least)),
                     _percent(note.confidence),
                     note.reason,
                 ) + file_of(note.source)
@@ -462,7 +490,7 @@ def apply_report(
                 (
                     address_cell(item.address, links),
                     escape_markdown(_clip(item.current_name)),
-                    escape_markdown(_name_list(item.candidates, _CANDIDATES_SHOWN)),
+                    escape_markdown(_name_list(item.candidates, _CANDIDATES_SHOWN, item.total, item.at_least)),
                     _percent(item.confidence),
                 ) + file_of(item.source)
                 for item in plan.near_misses

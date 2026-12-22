@@ -94,7 +94,7 @@ def test_longdescription_replaces_the_readme_in_the_extension_manager(manifest):
 def test_version(manifest):
     from flirt_loader import __version__
 
-    assert manifest["version"] == "1.0.3" == __version__
+    assert manifest["version"] == "1.0.4" == __version__
     assert VERSION_RE.match(manifest["version"])
 
 
@@ -150,6 +150,7 @@ def test_ci_runs_the_tests_on_every_platform_and_python():
     for item in ("ubuntu-latest", "windows-latest", '"3.10"', '"3.11"', '"3.12"', '"3.13"',
                  "python -m coverage run -m pytest tests/ -v", "python -m coverage report"):
         assert item in ci, item
+    assert "macos" not in ci
 
 
 def test_release_workflow_uses_the_vector35_action():

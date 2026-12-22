@@ -136,6 +136,14 @@ class MatchResult:
     function itself).  ``publics`` lists every ``(offset, name, local)`` of the
     matching module, ``references`` its ``(offset, name)`` references.
     ``raw_confidence`` is the confidence before the collision division.
+    ``total_names`` is the number of distinct names that matched (``0`` when
+    not known; ``alternatives`` holds at most :data:`MAX_COLLISION_NAMES` - 1
+    of them) and ``names_at_least`` tells that more than
+    :data:`MAX_ACCEPTED_MODULES` modules matched, so ``total_names`` is only
+    a lower bound.  ``module_name_counts`` is ``(inside, outside)``: the
+    names of ``publics`` other than this one with ``0 < offset <
+    max(module_length, 1)``, and those whose offset lies outside
+    ``0..max(module_length, 1) - 1`` (``None`` when not known).
     """
 
     name: str
@@ -150,6 +158,9 @@ class MatchResult:
     raw_confidence: float = 0.0
     collision: bool = False
     alternatives: Tuple[str, ...] = ()
+    total_names: int = 0
+    names_at_least: bool = False
+    module_name_counts: Optional[Tuple[int, int]] = None
     #: signature file the match came from (set when results of several files are merged)
     source: str = ""
 
@@ -165,6 +176,7 @@ class _Candidate:
     __slots__ = (
         "crc_len", "crc16", "length", "tails", "refs", "name", "offset", "publics", "public_offsets", "flagged",
         "order", "fixed", "pattern_bits", "depth", "tail_span", "tail_value", "tail_mask", "tail_count", "tail_end",
+        "name_counts",
     )
 
     def __init__(
@@ -211,6 +223,13 @@ class _Candidate:
         self.offset = primary.offset
         self.publics = publics
         self.public_offsets = frozenset(offset for offset, _, _ in publics)
+        limit = max(module.length, 1)
+        others = [offset for offset, name, _ in publics if (offset, name) != (primary.offset, primary.name)]
+        #: see MatchResult.module_name_counts
+        self.name_counts = (
+            sum(1 for offset in others if 0 < offset < limit),
+            sum(1 for offset in others if not 0 <= offset < limit),
+        )
         self.flagged = primary.collision
         self.order = order
         self.fixed = fixed
@@ -582,6 +601,9 @@ def _rank(
                 raw_confidence=round(confidence, 6),
                 collision=distinct > 1,
                 alternatives=alternatives,
+                total_names=distinct,
+                names_at_least=overflow,
+                module_name_counts=candidate.name_counts,
             )
         )
     results.sort(key=lambda result: (-result.confidence, result.name, result.offset))

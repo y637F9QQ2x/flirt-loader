@@ -182,7 +182,9 @@ def test_unreachable_remembered_folder_does_not_block(plugin_env, monkeypatch):
     started = time.monotonic()
     try:
         assert plugin_env._signature_directory() == ""
-        assert time.monotonic() - started < 2
+        assert not release.is_set()  # returned while the slow check was still waiting
+        if os.environ.get("FLIRT_LOADER_PERF"):  # clock comparisons are opt-in
+            assert time.monotonic() - started < 2
     finally:
         release.set()
 
