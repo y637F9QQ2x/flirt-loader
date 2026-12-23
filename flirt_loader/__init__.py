@@ -1,3 +1,3 @@
 """FLIRT Loader: apply IDA FLIRT signatures (.sig / .pat) in Binary Ninja."""
 
-__version__ = "1.0.4"
+__version__ = "1.0.5"
