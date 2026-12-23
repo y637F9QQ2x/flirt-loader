@@ -50,6 +50,8 @@ MAX_REFERENCE_PASSES = 4
 SIGNATURE_EXTENSIONS = (".sig", ".pat")
 #: Subfolders named in the message for a folder without signature files.
 MAX_LISTED_SUBFOLDERS = 8
+#: Files named in the warning about functions that could not be matched (the log names every one).
+MAX_FAILED_FILES_LISTED = 20
 # IDA keeps its signatures in one subfolder of ``sig`` per processor module: PLFM id -> folder name.
 _IDA_SIG_FOLDERS: Mapping[int, str] = MappingProxyType({0: "pc", 12: "mips", 13: "arm", 15: "ppc"})
 
@@ -344,7 +346,7 @@ def run(
         item.scanned = scan.scanned
     result.scanned = max(scan.scanned for scan in scans.values())
     if result.scanned == 0:
-        result.unscanned_reason = _unscanned_reason(requested, single_function, loaded)
+        result.unscanned_reason = _unscanned_reason(requested, single_function, loaded, len(_distinct(failed_at)))
 
     def make_plan() -> Plan:
         merged = merge_file_matches([(item.source, scans[item.source].matches) for item in loaded])
@@ -398,6 +400,9 @@ def run(
                     result.cancelled = True
                     return result
                 scan.ref_targets |= rescan.ref_targets
+                # a function scanned in the first pass that fails now leaves the scanned count: failed
+                # functions are counted only as failed
+                item.scanned -= len(rescan.failed_at - failed_at[item.source])
                 failed_at[item.source] |= rescan.failed_at
                 for func in again:
                     address = _start_of(func)
@@ -469,20 +474,39 @@ def _unique_source(path: str, taken: Set[str]) -> str:
     return f"{base} ({number})"
 
 
+def _distinct(failed_at: Mapping[str, Set[Any]]) -> Set[Any]:
+    """The functions that failed for at least one file (one function failing for several files counts once)."""
+    return set().union(*failed_at.values())
+
+
 def _report_failed(result: RunResult, loaded: Sequence[FileResult], failed_at: Mapping[str, Set[Any]]) -> None:
-    """Count, log at warn level and report the functions whose matching raised (they are in no other count)."""
+    """Count, log at warn level and report the functions whose matching raised (they are in no other count).
+
+    ``result.failed`` counts distinct functions, in the same units as
+    ``result.scanned``; each file's own count stays in ``item.failed``.
+    """
     for item in loaded:
         item.failed = len(failed_at.get(item.source, ()))
-    result.failed = sum(item.failed for item in loaded)
+    if loaded:  # rescan failures may have lowered the files' scanned counts
+        result.scanned = max(item.scanned for item in loaded)
+    result.failed = len(_distinct(failed_at))
     if not result.failed:
         return
+    if result.scanned == 0 and result.unscanned_reason is None:
+        result.unscanned_reason = _unscanned_reason((), False, loaded, result.failed)
     several = len(loaded) > 1
     for item in loaded:
         if item.failed:
             prefix = f"{item.source}: " if several else ""
             adapter.log("warn", f"{prefix}{item.failed} function(s) could not be matched (an error while reading or "
                                 "matching them); they are not in the counts")
-    detail = ", ".join(f"{item.source}: {item.failed}" for item in loaded if item.failed) if several else ""
+    detail = ""
+    if several:
+        failing = [item for item in loaded if item.failed]
+        parts = [f"{item.source}: {item.failed}" for item in failing[:MAX_FAILED_FILES_LISTED]]
+        if len(failing) > MAX_FAILED_FILES_LISTED:
+            parts.append(f"... and {len(failing) - MAX_FAILED_FILES_LISTED} more")
+        detail = f"in {len(failing)} file(s): " + ", ".join(parts)
     result.warnings.append(
         f"{result.failed} function(s) could not be matched because reading or matching them failed"
         + (f" ({detail})" if detail else "") + "; see the log"
@@ -527,7 +551,11 @@ def _starts_of(bv: Any) -> Set[int]:
     return starts
 
 
-def _unscanned_reason(requested: Sequence[Any], single_function: bool, loaded: Sequence[FileResult]) -> str:
+def _unscanned_reason(
+    requested: Sequence[Any], single_function: bool, loaded: Sequence[FileResult], failed: int = 0
+) -> str:
+    if failed:
+        return f"No function was scanned: matching failed for every function ({failed}); see the log."
     if single_function and requested:
         return ("No function was scanned: the selected function is an import or external stub, which has no code "
                 "in this binary.")

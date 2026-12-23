@@ -1018,7 +1018,8 @@ def _splice_superseded(bv: Any, record: Dict[str, Any], later: Optional[Dict[str
     ``later`` is the next kept record at the same address.  When its
     previous name is the name ``record`` gave, removing ``record`` alone must
     not leave ``later`` restoring that name: ``later`` takes over what
-    ``record`` would have restored.  Returns ``True`` when it did.
+    ``record`` would have restored, and the function ``record`` created (if
+    any), which removing ``later`` then removes.  Returns ``True`` when it did.
     """
     if later is None or not later.get("previous_user"):
         return False
@@ -1029,6 +1030,8 @@ def _splice_superseded(bv: Any, record: Dict[str, Any], later: Optional[Dict[str
     later["previous"] = record.get("previous")
     later["previous_user"] = bool(record.get("previous_user"))
     later["previous_type"] = record.get("previous_type", 0) if record.get("previous_user") else 0
+    if record.get("created_function"):
+        later["created_function"] = True
     return True
 
 

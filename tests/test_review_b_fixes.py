@@ -78,9 +78,10 @@ def test_failed_functions_are_reported_per_file(plugin_env, monkeypatch, tmp_pat
     _break_reads_at(monkeypatch, STRLEN_AT, COPY_AT)
     result = plugin_env.apply_signatures(build_view(), [str(tmp_path / "a.pat"), str(tmp_path / "b.pat")],
                                          preview=True)
-    assert result.failed == 4 and [item.failed for item in result.files] == [2, 2]
-    assert ("4 function(s) could not be matched because reading or matching them failed (a.pat: 2, b.pat: 2); "
-            "see the log") in result.warnings
+    # the same two functions failed for both files: two distinct functions, in the units of result.scanned
+    assert result.failed == 2 and [item.failed for item in result.files] == [2, 2]
+    assert ("2 function(s) could not be matched because reading or matching them failed (in 2 file(s): a.pat: 2, "
+            "b.pat: 2); see the log") in result.warnings
     assert any(line.startswith("a.pat: 2 function(s) could not be matched") for _, line, _ in bn.LOG)
 
 
