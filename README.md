@@ -1,12 +1,10 @@
 # FLIRT Loader
 
-Apply IDA FLIRT signature files (`.sig` and `.pat`) to the functions of a
-Binary Ninja view.
-
-FLIRT Loader matches the functions of a binary against a signature file and
-names the functions that match, as library functions. It reads both the
-binary `.sig` format and the text `.pat` format; the format is detected from
-the file contents, not from the extension.
+FLIRT Loader applies IDA FLIRT signature files to the functions of a Binary
+Ninja view: it matches each function against the file and names the functions
+that match as library functions. It reads the binary `.sig` format and the
+text `.pat` format, and detects the format from the file contents, not from
+the extension.
 
 ## Installation
 
@@ -21,14 +19,19 @@ All commands are under **Plugins > FLIRT Loader**.
 | Command | What it does |
 |---|---|
 | Apply signature file... | Asks for a `.sig` or `.pat` file, matches every function of the view and applies the names. Runs as a cancellable background task; cancelling applies nothing. |
-| Apply all signature files in a folder... | Asks for a folder and uses every `.sig` and `.pat` file directly inside it in one combined run (for example a compiler runtime plus a few libraries, or IDA's `sig/pc` folder). Subfolders are not searched: for a folder such as IDA's `sig`, which only holds one subfolder per processor (`pc`, `arm`, ...), the message lists the subfolders that contain signature files and suggests the one for the view's processor. Files that cannot be read, and files whose processor or bitness clearly differs from the view, are skipped; the report lists every file with its result. |
-| Apply signature file to current function... | Matches only the selected function and names only that function. Other functions are never changed, also not through the other names of the matched module. |
+| Apply all signature files in a folder... | Asks for a folder and uses every `.sig` and `.pat` file directly inside it in one combined run (for example a compiler runtime plus a few libraries, or IDA's `sig/pc` folder). Files that cannot be read, and files whose processor or bitness clearly differs from the view, are skipped; the report lists every file with its result. |
+| Apply signature file to current function... | Matches only the selected function and names only that function. Other functions are never changed, not even through the other names of the matched module. |
 | Preview signature file matches... | Does everything "Apply" does except changing the view: the report shows the names that would be applied with the current settings. |
 | Show signature file information... | Shows the header fields (version, library name, processor, file/OS/application types, features), the module count and the names the file defines (name, offset, module length, CRC length, local/collision flags), without applying anything. |
 | Remove applied names and comments | Reverts the names, comments and tags FLIRT Loader applied to this view and deletes the functions it created (see "Undo" below). Asks for confirmation first, then runs as a cancellable background task; cancelling changes nothing. Only available when FLIRT Loader has applied something to the view. |
 
 The file prompt starts in the folder of the last signature file or folder you
 chose (setting `flirt_loader.signatureDirectory`).
+
+Subfolders of the chosen folder are not searched. When the folder itself holds
+no signature files but its subfolders do, as IDA's `sig` folder does with one
+subfolder per processor (`pc`, `arm`, ...), the message lists those subfolders
+and suggests the one for the view's processor.
 
 Before matching, "Apply", "Apply all signature files in a folder" and
 "Preview" wait for Binary Ninja's initial analysis to finish, so that every
@@ -137,16 +140,22 @@ until the plan stops changing (at most 4 passes). A wrapper that calls
 The tree in a `.sig` file is searched along every matching branch, so
 wildcard branches are not missed. Each function is first read with 512
 bytes; it is read again with the length the signature file needs (at most
-64 KiB) only when a module could not be checked with those bytes.
+64 KiB) only when a module could not be checked with those bytes. A startup
+signature file (feature flag "startup") is matched only against the
+program's entry functions (entry point, TLS callbacks and similar).
 
-**Confidence** is the number of verified bytes divided by 32, capped at 100%:
+### Confidence
+
+Confidence is the number of verified bytes divided by 32, capped at 100%:
 fixed pattern bytes + CRC bytes + tail bytes + 8 for every reference that was
 verified. A name that `sigmake` flagged as an unresolved collision gets half.
 Short modules therefore score low: a 6-byte function with no CRC block scores
 19% and is not applied with the default threshold.
 
-**Several modules with different names match**: they are told apart in this
-order.
+### Several matching modules
+
+When several modules with different names match one function, they are told
+apart in this order:
 
 1. A module that verified only a subset of what another module verified (the
    compared byte offsets and the verified references) loses: for example a
@@ -165,19 +174,18 @@ a report cell shows the first 12 of them. If a matched module elsewhere
 names the same address with one of the candidates (see "module names" below),
 that name is used.
 
-**Several signature files** ("Apply all signature files in a folder", or a
-list of files through the scripting API) are matched separately and combined
-before names are planned: when files name a function differently, the file
-whose match verified the most bytes wins; files that are equally strong make
-a collision.
+### Several signature files
 
-**Startup signature files** (feature flag "startup") are matched only against
-the program's entry functions (entry point, TLS callbacks and similar).
+The files of a folder, or a list of files passed through the scripting API,
+are matched separately and combined before names are planned. When files name
+a function differently, the file whose match verified the most bytes wins;
+files that are equally strong make a collision.
 
-**Which names are applied**: the name at offset 0 of the matched module names
-the function. With `flirt_loader.applyModuleNames` on, the module's other
-public names name the functions at those offsets (only offsets inside the
-module length). Where no function starts at such an offset, one is created
+### Which names are applied
+
+The name at offset 0 of the matched module names the function. With
+`flirt_loader.applyModuleNames` on, the module's other public names name the
+functions at those offsets (only offsets inside the module length). Where no function starts at such an offset, one is created
 when `flirt_loader.createFunctions` is on and the address is executable code
 of the view that does not hold an import or external symbol and does not lie
 inside an instruction of an existing function (the report marks it "new
@@ -189,7 +197,7 @@ reported as a conflict. Functions that already carry a non-default name are
 kept unless `flirt_loader.renameNamedFunctions` is on. Import and external
 stubs are never renamed.
 
-Names are defined as user `LibraryFunctionSymbol`s, also where they replace
+Names are defined as user `LibraryFunctionSymbol`s, even where they replace
 an existing symbol, so Binary Ninja treats the functions as library code.
 Mangled C++ names are demangled (`flirt_loader.demangleNames`): the symbol's
 short and full names are the demangled ones and its raw name is the mangled
@@ -347,8 +355,9 @@ compatibility checks and the reports. `flirt_loader/bn_adapter.py` and
 `flirt_loader/plugin.py` are the only modules that import `binaryninja`;
 `flirt_loader/runner.py` runs a whole signature run through the adapter.
 
-Run the tests as CI does (Python 3.10 or later; no Binary Ninja needed - a
-fake `binaryninja` package under `tests/fake_binaryninja` stands in for it):
+Run the tests as CI does. They need Python 3.10 or later but not Binary
+Ninja: a fake `binaryninja` package under `tests/fake_binaryninja` stands in
+for it.
 
 ```
 python -m pip install pytest "coverage[toml]"
