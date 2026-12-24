@@ -247,7 +247,7 @@ def test_write_rejects_fields_old_versions_cannot_hold(what, breaker):
 # random model round trips
 # ---------------------------------------------------------------------------
 
-_NAME_CHARS = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_@?$<>:~ \x7fé名😀"
+_NAME_CHARS = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_@?$<>:~ \x7fé\u540d😀"
 
 
 def _name(rng):

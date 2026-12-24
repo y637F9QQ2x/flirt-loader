@@ -19,7 +19,7 @@ def test_non_default_names(name):
 
 def test_control_characters():
     assert has_control_characters("a\x00b") and has_control_characters("\x7f") and has_control_characters("\x85")
-    assert not has_control_characters("?foo@@YAXXZ") and not has_control_characters("é名")
+    assert not has_control_characters("?foo@@YAXXZ") and not has_control_characters("é\u540d")
     # the Unicode line and paragraph separators would split a comment line
     assert has_control_characters("a\u2028b") and has_control_characters("a\u2029b")
 
