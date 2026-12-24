@@ -140,9 +140,7 @@ until the plan stops changing (at most 4 passes). A wrapper that calls
 The tree in a `.sig` file is searched along every matching branch, so
 wildcard branches are not missed. Each function is first read with 512
 bytes; it is read again with the length the signature file needs (at most
-64 KiB) only when a module could not be checked with those bytes. A startup
-signature file (feature flag "startup") is matched only against the
-program's entry functions (entry point, TLS callbacks and similar).
+64 KiB) only when a module could not be checked with those bytes.
 
 ### Confidence
 
@@ -176,10 +174,16 @@ that name is used.
 
 ### Several signature files
 
-The files of a folder, or a list of files passed through the scripting API,
-are matched separately and combined before names are planned. When files name
-a function differently, the file whose match verified the most bytes wins;
-files that are equally strong make a collision.
+The files of "Apply all signature files in a folder", or a list of files
+passed through the scripting API, are matched separately and combined before
+names are planned. When files name a function differently, the file whose
+match verified the most bytes wins; files that are equally strong make a
+collision.
+
+### Startup signature files
+
+Startup signature files (feature flag "startup") are matched only against
+the program's entry functions (entry point, TLS callbacks and similar).
 
 ### Which names are applied
 
