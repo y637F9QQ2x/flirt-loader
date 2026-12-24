@@ -36,7 +36,7 @@ def _states(*addresses):
     return {address: FunctionState(address, f"sub_{address:x}", True) for address in addresses}
 
 
-# --- A-A1: the collision caps are carried into the plan and the report ---------------------------------------------
+# --- the collision caps are carried into the plan and the report ---------------------------------------------------
 
 def test_match_results_carry_the_full_number_of_colliding_names():
     count = MAX_COLLISION_NAMES + 6
@@ -115,7 +115,7 @@ def test_the_runner_logs_a_warning_when_a_cap_was_hit():
     assert not [text for level, text, _ in bn.LOG if level == "warn"]
 
 
-# --- A-A2: names outside the matched module are counted ------------------------------------------------------------
+# --- names outside the matched module are counted ------------------------------------------------------------------
 
 def test_a_primary_name_outside_the_module_is_counted_and_explained():
     (entry,) = parse_pat("55" + ".." * 31 + " 00 0000 0020 :0040 _bar\n---\n")
@@ -148,7 +148,7 @@ def test_an_inside_name_is_not_counted_as_outside():
     assert "outside the matched module" not in apply_report("a.pat", plan, plan.renames, scanned=2)
 
 
-# --- A-A3: bytes after a compressed stream are counted -------------------------------------------------------------
+# --- bytes after a compressed stream are counted -------------------------------------------------------------------
 
 @pytest.mark.parametrize("pack", [zlib.compress, lambda data: _raw_deflate(data)])
 def test_bytes_after_a_compressed_tree_are_counted_and_reported(pack):
@@ -165,7 +165,7 @@ def _raw_deflate(data: bytes) -> bytes:
     return packer.compress(data) + packer.flush()
 
 
-# --- A-A4: the rejected-line count says "at least" at the cap ------------------------------------------------------
+# --- the rejected-line count says "at least" at the cap ------------------------------------------------------------
 
 def test_the_all_rejected_error_says_at_least_at_the_cap():
     text = "\n".join("zz not a pattern line" for _ in range(MAX_COLLECTED_ERRORS + 500)) + "\n"
@@ -176,7 +176,7 @@ def test_the_all_rejected_error_says_at_least_at_the_cap():
     assert "(2 rejected" in str(caught.value) and "at least 2" not in str(caught.value)
 
 
-# --- A-A5: the limit counters count each left-out name once --------------------------------------------------------
+# --- the limit counters count each left-out name once --------------------------------------------------------------
 
 def test_dropped_names_over_the_list_limit_are_counted_once(monkeypatch):
     monkeypatch.setattr(planner_module, "MAX_DROPPED", 1)

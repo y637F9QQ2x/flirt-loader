@@ -18,7 +18,7 @@ def _crc_line(crc_len, length, name, extra=""):
 
 
 def test_a_pattern_only_module_loses_against_a_crc_verified_one():
-    """The finding's example: short_a (pattern only) vs long_b (pattern + 16 CRC bytes)."""
+    """A pattern-only module (short_a) against one with 16 CRC bytes (long_b)."""
     entries = parse_pat("\n".join([_crc_line(0, 0x20, "short_a"), _crc_line(0x10, 0x60, "long_b")]))
     (result,) = match_function(BODY, entries)
     assert result.name == "long_b" and not result.collision and result.alternatives == ()
